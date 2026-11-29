@@ -5,12 +5,89 @@ export interface ShareAppResult {
   ok: boolean;
 }
 
+/**
+ * Builds the public user share URL ending in `/xx` (strips stale query params like `?v=18`)
+ * and appends a single fresh `?v=<linkPreviewUpdatedAt>` cache-buster when set.
+ */
+export function buildPublicShareUrl(
+  configuredShareUrl?: string,
+  previewUpdatedAt?: number
+): string {
+  const win = typeof window !== 'undefined' ? window : null;
+  const originUrl = win ? win.location.origin : 'https://suzika-call-pic.web.app';
+  const isCustomHostedDomain =
+    Boolean(win) &&
+    !win!.location.hostname.includes('.run.app') &&
+    win!.location.hostname !== 'localhost' &&
+    win!.location.hostname !== '127.0.0.1';
+
+  let rawPublicUrl = '';
+  const cfg = (configuredShareUrl || '').trim();
+  if (cfg && !cfg.includes('vercel.app') && !(isCustomHostedDomain && cfg.includes('ais-pre-'))) {
+    rawPublicUrl = cfg.includes('ais-dev-') ? cfg.replace('ais-dev-', 'ais-pre-') : cfg;
+  } else {
+    rawPublicUrl = originUrl.includes('ais-dev-') ? originUrl.replace('ais-dev-', 'ais-pre-') : originUrl;
+  }
+
+  try {
+    const u = new URL(rawPublicUrl);
+    u.searchParams.delete('v');
+    if (!u.pathname || u.pathname === '/') {
+      u.pathname = '/xx';
+    } else {
+      u.pathname = u.pathname.replace(/\/+$/, '') || '/xx';
+    }
+    const ver = previewUpdatedAt ? Number(previewUpdatedAt) : 0;
+    if (ver > 0) {
+      u.searchParams.set('v', String(ver));
+    }
+    return u.toString();
+  } catch {
+    const cleaned = rawPublicUrl.split('?')[0].replace(/\/+$/, '');
+    const withPath = cleaned.endsWith('/xx') ? cleaned : `${cleaned}/xx`;
+    const ver = previewUpdatedAt ? Number(previewUpdatedAt) : 0;
+    return ver > 0 ? `${withPath}?v=${ver}` : withPath;
+  }
+}
+
+/**
+ * Builds a unique per-picture share URL (`/s/<linkId>`) so each saved preview image
+ * gets its own dedicated OpenGraph image & link.
+ */
+export function buildPreviewVariantUrl(
+  linkId: string,
+  configuredShareUrl?: string
+): string {
+  const safeId = encodeURIComponent(String(linkId || '').trim());
+  const win = typeof window !== 'undefined' ? window : null;
+  const originUrl = win ? win.location.origin : 'https://suzika-call-pic.web.app';
+  const isCustomHostedDomain =
+    Boolean(win) &&
+    !win!.location.hostname.includes('.run.app') &&
+    win!.location.hostname !== 'localhost' &&
+    win!.location.hostname !== '127.0.0.1';
+
+  let baseOrigin = '';
+  const cfg = (configuredShareUrl || '').trim();
+  if (cfg && !cfg.includes('vercel.app') && !(isCustomHostedDomain && cfg.includes('ais-pre-'))) {
+    try {
+      const normalizedCfg = cfg.includes('ais-dev-') ? cfg.replace('ais-dev-', 'ais-pre-') : cfg;
+      baseOrigin = new URL(normalizedCfg).origin;
+    } catch {}
+  }
+  if (!baseOrigin) {
+    baseOrigin = originUrl.includes('ais-dev-') ? originUrl.replace('ais-dev-', 'ais-pre-') : originUrl;
+  }
+  return `${baseOrigin.replace(/\/+$/, '')}/s/${safeId}`;
+}
+
 let cachedLogoFile: File | null = null;
+let cachedPreviewKey = '';
 let preloadPromise: Promise<File | null> | null = null;
 
 /**
- * Generates a crisp PNG SUZIKA Call Pic branded logo card directly in-memory
- * if the static /og-image.png fetch isn't cached yet, guaranteeing zero async delay
+ * Generates a crisp JPEG SUZIKA Call Pic branded logo card directly in-memory
+ * if the static /link-preview-v4.jpg fetch isn't cached yet, guaranteeing zero async delay
  * so mobile browsers never drop the user-gesture token before navigator.share().
  */
 function buildInstantCanvasLogoFile(): Promise<File | null> {
@@ -65,54 +142,93 @@ function buildInstantCanvasLogoFile(): Promise<File | null> {
       // Title
       ctx.fillStyle = '#ff35bb';
       ctx.font = 'bold 26px sans-serif';
-      ctx.fillText('OFFICIAL WEB & ANDROID APP', 435, 235);
+      ctx.fillText('OFFICIAL APP • LINK PREVIEW', 435, 225);
 
       ctx.fillStyle = '#ffffff';
       ctx.font = '900 72px sans-serif';
-      ctx.fillText('SUZIKA Call Pic', 435, 325);
+      ctx.fillText('SUZIKA Call Pic', 435, 315);
 
       ctx.fillStyle = '#b4bdd6';
       ctx.font = '500 30px sans-serif';
-      ctx.fillText('HD Photo Gallery • Full-Screen Video Reels', 435, 382);
+      ctx.fillText('HD Photo Gallery • Full-Screen Video Reels', 435, 372);
 
       ctx.fillStyle = '#00d2ff';
       ctx.font = 'bold 28px sans-serif';
-      ctx.fillText('Photo  ·  Video  ·  Community', 435, 434);
+      ctx.fillText('Home  ·  Gallery  ·  Videos  ·  Private  ·  Profile', 435, 424);
 
       canvas.toBlob((blob) => {
         if (!blob) return resolve(null);
-        resolve(new File([blob], 'suzika-call-pic-logo.png', { type: 'image/png' }));
-      }, 'image/png');
+        resolve(new File([blob], 'suzika-call-pic-preview.jpg', { type: 'image/jpeg' }));
+      }, 'image/jpeg', 0.9);
     } catch {
       resolve(null);
     }
   });
 }
 
+function dataUrlToFile(dataUrl: string, filename = 'suzika-call-pic-preview.jpg'): File | null {
+  try {
+    const parts = dataUrl.split(',');
+    if (parts.length < 2) return null;
+    const mimeMatch = parts[0].match(/data:([^;]+)/);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const bstr = atob(parts[1]);
+    let n = bstr.length;
+    const u8 = new Uint8Array(n);
+    while (n--) u8[n] = bstr.charCodeAt(n);
+    return new File([u8], filename, { type: mime });
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Preloads /og-image.png?v=5 into memory so tapping Share has 0 network wait
- * and preserves the browser's user-gesture requirement for navigator.share({ files }).
+ * Preloads the Admin-configured preview image (or /link-preview-v4.jpg) into memory
+ * so tapping Share has 0 network wait and preserves navigator.share({ files }) gesture.
  */
-export function preloadShareLogoFile(): Promise<File | null> {
-  if (cachedLogoFile) return Promise.resolve(cachedLogoFile);
-  if (preloadPromise) return preloadPromise;
+export function preloadShareLogoFile(customPreviewUrl?: string): Promise<File | null> {
+  const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v4.jpg';
+  if (cachedLogoFile && cachedPreviewKey === targetSrc) {
+    return Promise.resolve(cachedLogoFile);
+  }
+  if (preloadPromise && cachedPreviewKey === targetSrc) {
+    return preloadPromise;
+  }
+
+  cachedPreviewKey = targetSrc;
+  cachedLogoFile = null;
 
   preloadPromise = (async () => {
-    try {
-      const res = await fetch('/og-image.png?v=5', { credentials: 'include' });
-      if (res.ok) {
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('text/html')) {
-          const blob = await res.blob();
-          cachedLogoFile = new File([blob], 'suzika-call-pic-logo.png', {
-            type: blob.type || 'image/png',
-          });
-          return cachedLogoFile;
-        }
+    if (targetSrc.startsWith('data:image/')) {
+      const f = dataUrlToFile(targetSrc);
+      if (f) {
+        cachedLogoFile = f;
+        return f;
       }
-    } catch {
-      // Fallback below
     }
+
+    const candidates = targetSrc === '/link-preview-v4.jpg'
+      ? ['/link-preview-v4.jpg']
+      : [targetSrc, '/link-preview-v4.jpg'];
+
+    for (const url of candidates) {
+      try {
+        const res = await fetch(url, { credentials: url.startsWith('/') ? 'include' : 'omit' });
+        if (res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (!ct.includes('text/html')) {
+            const blob = await res.blob();
+            cachedLogoFile = new File([blob], 'suzika-call-pic-preview.jpg', {
+              type: blob.type || 'image/jpeg',
+            });
+            return cachedLogoFile;
+          }
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+
     const fallbackFile = await buildInstantCanvasLogoFile();
     if (fallbackFile) cachedLogoFile = fallbackFile;
     return cachedLogoFile;
@@ -126,17 +242,21 @@ if (typeof window !== 'undefined') {
 }
 
 /**
- * Downloads the SUZIKA branded logo card PNG directly to phone storage
+ * Downloads the current share preview image directly to phone storage
  * so users can attach it directly in IMO/Messenger if their browser restricts Web Share files.
  */
-export async function downloadShareLogoCard(): Promise<boolean> {
+export async function downloadShareLogoCard(customPreviewUrl?: string): Promise<boolean> {
   try {
-    const file = cachedLogoFile || (await preloadShareLogoFile());
+    const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v4.jpg';
+    const file =
+      cachedLogoFile && cachedPreviewKey === targetSrc
+        ? cachedLogoFile
+        : await preloadShareLogoFile(targetSrc);
     if (!file) return false;
     const blobUrl = URL.createObjectURL(file);
     const a = document.createElement('a');
     a.href = blobUrl;
-    a.download = 'SUZIKA-Call-Pic-Logo.png';
+    a.download = 'SUZIKA-Call-Pic-Preview.jpg';
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -148,18 +268,26 @@ export async function downloadShareLogoCard(): Promise<boolean> {
 }
 
 /**
- * Shares the SUZIKA branded logo card + link via Android Web Share API.
+ * Shares the SUZIKA link preview image + link via Android Web Share API.
  * Crucially omits `url` when passing `files` because Android Chrome/IMO drops or rejects
- * attached logo images when `url` is passed alongside `files`.
+ * attached images when `url` is passed alongside `files`.
  */
-export async function shareAppWithLogo(appUrl: string): Promise<ShareAppResult> {
-  const shareTitle = 'SUZIKA Call Pic';
-  const shareTextWithLink = `SUZIKA Call Pic — HD ছবি ও ফুল-স্ক্রিন ভিডিও রিলস দেখতে নিচের লিংকে ক্লিক করুন:\n${appUrl}`;
+export async function shareAppWithLogo(
+  appUrl: string,
+  customPreviewUrl?: string,
+  customTitle?: string
+): Promise<ShareAppResult> {
+  const shareTitle = customTitle?.trim() || 'SUZIKA Call Pic';
+  const shareTextWithLink = `${shareTitle} — HD ছবি ও ফুল-স্ক্রিন ভিডিও রিলস দেখতে নিচের লিংকে ক্লিক করুন:\n${appUrl}`;
+  const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v4.jpg';
 
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
-    // 1. Try attaching preloaded logo File synchronously within the user-gesture window
+    // 1. Try attaching preloaded preview File synchronously within the user-gesture window
     try {
-      const logoFile = cachedLogoFile || (await preloadShareLogoFile());
+      const logoFile =
+        cachedLogoFile && cachedPreviewKey === targetSrc
+          ? cachedLogoFile
+          : await preloadShareLogoFile(targetSrc);
       if (logoFile && typeof navigator.canShare === 'function') {
         const mediaPayload: ShareData = {
           title: shareTitle,

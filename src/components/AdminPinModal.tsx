@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Lock, ShieldCheck, AlertCircle, Sparkles } from 'lucide-react';
 import { soundFX } from '../utils/audio';
 
@@ -20,6 +20,11 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
 
   const [showPin, setShowPin] = useState(false);
 
+  useEffect(() => {
+    setPin('');
+    setError(null);
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const normalizeInputPin = (raw: string): string => {
@@ -33,15 +38,9 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const test = normalizeInputPin(pin);
-    const validPins = [
-      '125687',
-      '527678',
-      '1234',
-      '123456',
-      normalizeInputPin(correctPin || '125687'),
-    ];
+    const expectedPin = normalizeInputPin(correctPin || '125687');
 
-    if (validPins.includes(test) || test === '125687') {
+    if (test !== '' && test === expectedPin) {
       soundFX.playSuccess();
       sessionStorage.setItem('zuzika_admin_auth', 'true');
       setPin('');
@@ -49,7 +48,7 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
       onSuccess();
     } else {
       soundFX.playPop();
-      setError('ভুল পাসকোড! সঠিক ৬ সংখ্যার কোড দিন (যেমন: 125687)');
+      setError('ভুল পাসওয়ার্ড! সঠিক গোপন পাসকোড দিন।');
     }
   };
 

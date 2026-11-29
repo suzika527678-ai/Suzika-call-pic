@@ -27,6 +27,7 @@ import {
   getOpenInChromeIntentUrl,
 } from '../utils/deviceDetection';
 import { SuzikaLogo } from './SuzikaLogo';
+import { buildPublicShareUrl } from '../utils/share';
 
 interface MobileInstallModalProps {
   isOpen: boolean;
@@ -210,16 +211,10 @@ export const MobileInstallModal: React.FC<MobileInstallModalProps> = ({
         return true;
       }
     })();
-  const publicUserAppUrl = (() => {
-    const configured = bannerConfig?.customShareUrl?.trim();
-    if (configured && configured.startsWith('http') && !configured.includes('ais-dev-')) {
-      return configured;
-    }
-    if (currentOriginHref.includes('ais-dev-')) {
-      return currentOriginHref.replace('ais-dev-', 'ais-pre-');
-    }
-    return currentOriginHref;
-  })();
+  const publicUserAppUrl = buildPublicShareUrl(
+    bannerConfig?.customShareUrl,
+    bannerConfig?.linkPreviewUpdatedAt
+  );
   const chromeIntentUrl = getOpenInChromeIntentUrl(publicUserAppUrl);
 
   return (

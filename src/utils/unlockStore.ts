@@ -1,4 +1,6 @@
-import { PhotoItem, VideoItem, AppBannerConfig, CategoryType } from '../types';
+import { PhotoItem, VideoItem, AppBannerConfig, CategoryType, UserProfile } from '../types';
+
+export type MediaBlurMode = 'none' | 'blur' | 'coin';
 
 /**
  * Storage and management of unlocked media items.
@@ -74,7 +76,7 @@ export function recordMediaUnlocked(
 }
 
 /**
- * Check if a specific ID is currently unlocked
+ * Check if a specific ID is currently unlocked via rewarded ad
  */
 export function isIdUnlocked(id: string): boolean {
   const record = memoryUnlockedMap.get(id);
@@ -88,22 +90,77 @@ export function isIdUnlocked(id: string): boolean {
 }
 
 /**
- * Check if a Photo should be blurred/locked
- * Premium photos: Explicitly locked by admin, or belonging to configured premium categories
- * (e.g. 'Sexy', 'Call', 'Hot' as indicated in the UI)
+ * Resolve configured coin price for a coin-locked photo or video
+ */
+export function getMediaCoinPrice(
+  item?: { coinPrice?: number } | null,
+  config?: AppBannerConfig
+): number {
+  const raw = Number(item?.coinPrice);
+  if (Number.isFinite(raw) && raw >= 1) return Math.floor(raw);
+  const fallback = Number(config?.defaultPrivateVideoCoins);
+  if (Number.isFinite(fallback) && fallback >= 1) return Math.floor(fallback);
+  return 50;
+}
+
+/**
+ * Check if a photo or video was unlocked with Coins by the current user
+ */
+export function isMediaUnlockedWithCoins(
+  id: string,
+  userProfile?: UserProfile
+): boolean {
+  if (!id) return false;
+  if (Array.isArray(userProfile?.unlockedPrivateVideoIds) && userProfile.unlockedPrivateVideoIds.includes(id)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Check if item specifically requires Coins to unlock (Coin Lock Blur)
+ */
+export function isCoinLockedPhoto(
+  photo?: PhotoItem | null,
+  userProfile?: UserProfile
+): boolean {
+  if (!photo) return false;
+  return photo.blurMode === 'coin' && !isMediaUnlockedWithCoins(photo.id, userProfile);
+}
+
+export function isCoinLockedVideo(
+  video?: VideoItem | null,
+  userProfile?: UserProfile
+): boolean {
+  if (!video) return false;
+  if (video.videoUrl?.startsWith('blob:') || video.isPrivatePhoneVideo === true) {
+    return false;
+  }
+  return video.blurMode === 'coin' && !isMediaUnlockedWithCoins(video.id, userProfile);
+}
+
+/**
+ * Check if a Photo should be locked inside the Lightbox (requires Coin or Rewarded Ad)
+ * Note: blurMode === 'blur' (শুধু ব্লার) blurs the card thumbnail only and opens clearly without lock!
  */
 export function isPhotoLocked(
   photo: PhotoItem,
-  config?: AppBannerConfig
+  config?: AppBannerConfig,
+  userProfile?: UserProfile
 ): boolean {
   if (!photo) return false;
 
-  // If already unlocked by watching a rewarded ad, return false
-  if (isIdUnlocked(photo.id)) {
+  if (photo.blurMode === 'coin') {
+    return !isMediaUnlockedWithCoins(photo.id, userProfile);
+  }
+  if (photo.blurMode === 'blur' || photo.blurMode === 'none') {
     return false;
   }
 
-  // If photo is explicitly marked locked in its document
+  // Legacy Ad-unlock flow
+  if (isIdUnlocked(photo.id)) {
+    return false;
+  }
   if (photo.isLocked === true) {
     return true;
   }
@@ -111,7 +168,6 @@ export function isPhotoLocked(
     return false;
   }
 
-  // Check category lock rule from config or default premium categories ('Sexy', 'Call', 'Hot')
   const lockedCategories: CategoryType[] = config?.lockedCategories || ['Sexy', 'Call', 'Hot'];
   if (config?.requireAdForPremiumPhotos !== false && lockedCategories.includes(photo.category)) {
     return true;
@@ -121,27 +177,46 @@ export function isPhotoLocked(
 }
 
 /**
- * Check if a Video should be blurred/locked
- * Online videos: Locked by default unless unlocked by watching Rewarded Ad.
- * PRIVATE PHONE VIDEOS: NEVER LOCKED OR BLURRED (Requirement 10).
+ * Check if a Photo card thumbnail should be visually blurred on feed/grid
+ */
+export function isPhotoCardBlurred(
+  photo: PhotoItem,
+  config?: AppBannerConfig,
+  userProfile?: UserProfile
+): boolean {
+  if (!photo) return false;
+  if (photo.blurMode === 'blur') return true;
+  if (photo.blurMode === 'coin') return !isMediaUnlockedWithCoins(photo.id, userProfile);
+  if (photo.blurMode === 'none') return false;
+  return isPhotoLocked(photo, config, userProfile);
+}
+
+/**
+ * Check if a Video should be locked inside the Player (requires Coin or Rewarded Ad)
+ * PRIVATE PHONE VIDEOS: NEVER LOCKED OR BLURRED.
+ * Note: blurMode === 'blur' (শুধু ব্লার) blurs the card thumbnail only and opens clearly without lock!
  */
 export function isVideoLocked(
   video: VideoItem,
-  config?: AppBannerConfig
+  config?: AppBannerConfig,
+  userProfile?: UserProfile
 ): boolean {
   if (!video) return false;
 
-  // RULE 10: Private phone gallery videos are NEVER locked or blurred!
   if (video.videoUrl?.startsWith('blob:') || video.isPrivatePhoneVideo === true) {
     return false;
   }
 
-  // If user already earned reward for this video, it is unlocked
-  if (isIdUnlocked(video.id)) {
+  if (video.blurMode === 'coin') {
+    return !isMediaUnlockedWithCoins(video.id, userProfile);
+  }
+  if (video.blurMode === 'blur' || video.blurMode === 'none') {
     return false;
   }
 
-  // Explicit admin flag
+  if (isIdUnlocked(video.id)) {
+    return false;
+  }
   if (video.isLocked === false) {
     return false;
   }
@@ -149,12 +224,97 @@ export function isVideoLocked(
     return true;
   }
 
-  // Online uploaded videos require ad unlock if enabled in config (default: true)
   if (config?.lockOnlineVideosByDefault !== false) {
     return true;
   }
 
   return false;
+}
+
+/**
+ * Check if a Video card thumbnail should be visually blurred on feed/grid
+ */
+export function isVideoCardBlurred(
+  video: VideoItem,
+  config?: AppBannerConfig,
+  userProfile?: UserProfile
+): boolean {
+  if (!video) return false;
+  if (video.videoUrl?.startsWith('blob:') || video.isPrivatePhoneVideo === true) {
+    return false;
+  }
+  if (video.blurMode === 'blur') return true;
+  if (video.blurMode === 'coin') return !isMediaUnlockedWithCoins(video.id, userProfile);
+  if (video.blurMode === 'none') return false;
+  return isVideoLocked(video, config, userProfile);
+}
+
+/**
+ * Admin Panel configured blur mode for a Photo (ignoring user/device unlocks)
+ */
+export function getAdminPhotoBlurMode(
+  photo: PhotoItem,
+  config?: AppBannerConfig
+): MediaBlurMode {
+  if (!photo) return 'none';
+  if (photo.blurMode === 'coin') return 'coin';
+  if (photo.blurMode === 'blur') return 'blur';
+  if (photo.blurMode === 'none') return 'none';
+  if (photo.isLocked === true) return 'blur';
+  if (photo.isLocked === false) return 'none';
+
+  const lockedCategories: CategoryType[] = config?.lockedCategories || ['Sexy', 'Call', 'Hot'];
+  if (config?.requireAdForPremiumPhotos !== false && lockedCategories.includes(photo.category)) {
+    return 'blur';
+  }
+  return 'none';
+}
+
+/**
+ * Admin Panel configured blur mode for a Video (ignoring user/device unlocks)
+ */
+export function getAdminVideoBlurMode(
+  video: VideoItem,
+  config?: AppBannerConfig
+): MediaBlurMode {
+  if (!video) return 'none';
+  if (video.videoUrl?.startsWith('blob:') || video.isPrivatePhoneVideo === true) {
+    return 'none';
+  }
+  if (video.blurMode === 'coin') return 'coin';
+  if (video.blurMode === 'blur') return 'blur';
+  if (video.blurMode === 'none') return 'none';
+  if (video.isLocked === true) return 'blur';
+  if (video.isLocked === false) return 'none';
+
+  if (config?.lockOnlineVideosByDefault !== false) {
+    return 'blur';
+  }
+  return 'none';
+}
+
+export function isAdminPhotoEffectivelyBlurred(
+  photo: PhotoItem,
+  config?: AppBannerConfig
+): boolean {
+  return getAdminPhotoBlurMode(photo, config) !== 'none';
+}
+
+export function isAdminVideoEffectivelyBlurred(
+  video: VideoItem,
+  config?: AppBannerConfig
+): boolean {
+  return getAdminVideoBlurMode(video, config) !== 'none';
+}
+
+/**
+ * Revoke local unlock for a single item (e.g. when Admin turns Blur ON so they see it immediately too)
+ */
+export function revokeMediaUnlock(id: string): void {
+  if (!id) return;
+  if (memoryUnlockedMap.delete(id)) {
+    persistStore();
+  }
 }
 
 /**
@@ -164,3 +324,5 @@ export function clearUnlockedMedia(): void {
   memoryUnlockedMap.clear();
   persistStore();
 }
+
+

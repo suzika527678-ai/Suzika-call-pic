@@ -2,7 +2,7 @@ import React, { useState, useRef } from 'react';
 import { Search, Bell, PlusCircle, Smartphone, Monitor, X, ShieldCheck, Share2, Check } from 'lucide-react';
 import { TabType, UserProfile, AppBannerConfig, UserAccount } from '../types';
 import { soundFX } from '../utils/audio';
-import { shareAppWithLogo } from '../utils/share';
+import { shareAppWithLogo, buildPublicShareUrl } from '../utils/share';
 import { SuzikaLogo } from './SuzikaLogo';
 
 interface HeaderProps {
@@ -51,19 +51,10 @@ export const Header: React.FC<HeaderProps> = ({
   const [adminTapCount, setAdminTapCount] = useState(0);
   const tapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://suzika-call-pic.web.app';
-  const configuredShareUrl = bannerConfig?.customShareUrl?.trim() || '';
-  const isCustomHostedDomain =
-    typeof window !== 'undefined' &&
-    !window.location.hostname.includes('.run.app') &&
-    window.location.hostname !== 'localhost' &&
-    window.location.hostname !== '127.0.0.1';
-  const PUBLIC_APP_URL =
-    configuredShareUrl && !(isCustomHostedDomain && configuredShareUrl.includes('ais-pre-'))
-      ? configuredShareUrl
-      : originUrl.includes('ais-dev-')
-      ? originUrl.replace('ais-dev-', 'ais-pre-')
-      : originUrl;
+  const PUBLIC_APP_URL = buildPublicShareUrl(
+    bannerConfig?.customShareUrl,
+    bannerConfig?.linkPreviewUpdatedAt
+  );
 
   const handleLogoTap = () => {
     soundFX.playPop();
@@ -94,7 +85,11 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleShareApp = async () => {
     soundFX.playSuccess();
-    const result = await shareAppWithLogo(PUBLIC_APP_URL);
+    const result = await shareAppWithLogo(
+      PUBLIC_APP_URL,
+      bannerConfig?.linkPreviewImageUrl,
+      bannerConfig?.linkPreviewTitle
+    );
     if (result.ok) {
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 2500);
@@ -110,9 +105,9 @@ export const Header: React.FC<HeaderProps> = ({
           className="cursor-pointer group flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1 select-none"
           title="SUZIKA Call Pic"
         >
-          <SuzikaLogo size="sm" className="sm:w-9 sm:h-9 sm:rounded-xl group-hover:scale-105 transition-transform" />
+          <SuzikaLogo size="sm" className="w-10 h-10 sm:w-11 sm:h-11 sm:rounded-xl group-hover:scale-105 transition-transform" />
           <div className="min-w-0 flex-1">
-            <div className="font-display font-black text-[14px] sm:text-lg tracking-tight leading-none text-white truncate">
+            <div className="font-display font-black text-[15px] sm:text-xl tracking-tight leading-none text-white truncate">
               <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#ff35bb] via-[#a855f7] to-[#00d2ff]">
                 SUZIKA
               </span>{' '}

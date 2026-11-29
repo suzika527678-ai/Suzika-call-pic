@@ -8,9 +8,13 @@ const DB_NAME = 'zuzika_media_store_v1';
 const STORE_NAME = 'video_blobs';
 const DB_VERSION = 1;
 
+let legacyDbPromise: Promise<IDBDatabase> | null = null;
+
 function openDB(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (legacyDbPromise) return legacyDbPromise;
+  legacyDbPromise = new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
+      legacyDbPromise = null;
       reject(new Error('IndexedDB is not supported on this browser.'));
       return;
     }
@@ -23,9 +27,21 @@ function openDB(): Promise<IDBDatabase> {
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onclose = () => { legacyDbPromise = null; };
+      database.onversionchange = () => {
+        database.close();
+        legacyDbPromise = null;
+      };
+      resolve(database);
+    };
+    request.onerror = () => {
+      legacyDbPromise = null;
+      reject(request.error);
+    };
   });
+  return legacyDbPromise;
 }
 
 import { getPersistentMediaBlob, savePersistentMediaBlob } from './persistentMediaStore';

@@ -4194,5 +4194,9 @@
       "isLocalIndexedDB": false,
       "videoType": "direct"
     }
-  ]
+  ],
+  "bannerConfig": null,
+  "previewLinks": [],
+  "deletedPhotoIds": [],
+  "deletedVideoIds": []
 }

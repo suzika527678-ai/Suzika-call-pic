@@ -38,7 +38,9 @@ import {
   Coins,
   CheckCircle2,
   XCircle,
-  Clock
+  Clock,
+  Link2,
+  ExternalLink
 } from 'lucide-react';
 import {
   PhotoItem,
@@ -51,13 +53,15 @@ import {
   PrivateVideoItem,
   PrivateGalleryName,
   CoinRechargeRequest,
+  LinkPreviewVariant,
 } from '../types';
 import { REAL_ADMOB_CONFIG, TEST_ADMOB_CONFIG, PRIVATE_GALLERIES } from '../data/initialData';
 import { soundFX } from '../utils/audio';
-import { compressImageFile } from '../utils/imageCompressor';
+import { compressImageFile, fitImageForLinkPreview, preparePhotoForUpload } from '../utils/imageCompressor';
 import { AdBanner } from '../components/AdBanner';
 import { copyToClipboard } from '../utils/clipboard';
-import { formatLikes } from '../utils/formatters';
+import { buildPreviewVariantUrl, buildPublicShareUrl, shareAppWithLogo } from '../utils/share';
+import { formatLikes, formatExactDateTime, formatActiveTime } from '../utils/formatters';
 import { extractVideoMeta, getLocalVideoBlob, saveLocalVideoBlob } from '../utils/videoStorage';
 import { parseAdsterraTag } from '../utils/adsterraTagParser';
 import { getPhotoFallbackUrl, getVideoThumbnailFallbackUrl, handleImageFallback } from '../utils/mediaFallback';
@@ -69,8 +73,18 @@ import {
   hasVideoManifestInFirestore,
   extractStreamVideoId,
   isPermanentVideoSource,
+  saveDocToFirestoreReliable,
+  isBackendStreamAvailable,
 } from '../utils/cloudMediaStore';
+import { db, collection, getDocs, doc, deleteDoc } from '../firebase';
+import { cleanFirestoreDoc } from '../utils/cleanFirestoreDoc';
 import { isSameOriginLocalApkUrl, isValidRealApkUrl, resolveDirectApkDownloadUrl } from '../utils/deviceDetection';
+import {
+  getAdminPhotoBlurMode,
+  getAdminVideoBlurMode,
+  getMediaCoinPrice,
+  revokeMediaUnlock,
+} from '../utils/unlockStore';
 
 interface AdminDashboardViewProps {
   photos: PhotoItem[];
@@ -176,15 +190,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const handleUnlockAdmin = (e?: React.FormEvent, directPin?: string) => {
     if (e) e.preventDefault();
     const pinToTest = normalizeInputPin(directPin !== undefined ? directPin : enteredPin);
-    const validPins = [
-      '125687',
-      '527678',
-      '1234',
-      '123456',
-      normalizeInputPin(bannerConfig.adminPin || '125687'),
-    ];
+    const expectedPin = normalizeInputPin(bannerConfig.adminPin || '125687');
 
-    if (validPins.includes(pinToTest) || pinToTest === '125687') {
+    if (pinToTest !== '' && pinToTest === expectedPin) {
       soundFX.playSuccess();
       setIsAdminUnlocked(true);
       sessionStorage.setItem('zuzika_admin_auth', 'true');
@@ -192,7 +200,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setPinError(null);
     } else {
       soundFX.playPop();
-      setPinError('ভুল পাসকোড! আপনার গোপন কোডটি সঠিকভাবে দিন।');
+      setPinError('ভুল পাসওয়ার্ড! আপনার গোপন পাসকোডটি সঠিকভাবে দিন।');
     }
   };
 
@@ -219,6 +227,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [visibleAdminPhotos, setVisibleAdminPhotos] = useState(25);
   const [visibleAdminVideos, setVisibleAdminVideos] = useState(25);
   const [visibleAdminPrivate, setVisibleAdminPrivate] = useState(24);
+  const [presenceNow, setPresenceNow] = useState<number>(() => Date.now());
+
+  React.useEffect(() => {
+    if (!isAdminUnlocked || activeSection !== 'users') return;
+    setPresenceNow(Date.now());
+    const timer = window.setInterval(() => {
+      setPresenceNow(Date.now());
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [isAdminUnlocked, activeSection]);
+
+  const isUserCurrentlyActive = (u: UserAccount): boolean => {
+    if (u.isActive !== true) return false;
+    if (typeof u.lastActiveAtMs !== 'number' || u.lastActiveAtMs <= 0) return false;
+    return presenceNow - u.lastActiveAtMs <= 2.5 * 60 * 1000;
+  };
 
   // Private VIP Video & Coin Management States
   const [privateTitle, setPrivateTitle] = useState('');
@@ -230,6 +254,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [privateUploadStatus, setPrivateUploadStatus] = useState<string | null>(null);
   const [paymentNumbersSaved, setPaymentNumbersSaved] = useState(false);
   const [selectedPromoteVideoIds, setSelectedPromoteVideoIds] = useState<string[]>([]);
+  const [rechargeScreenshotPreview, setRechargeScreenshotPreview] = useState<string | null>(null);
 
   const isAllGalleriesSelected = selectedPrivateGalleries.length === PRIVATE_GALLERIES.length;
   const toggleAllPrivateGalleries = () => {
@@ -284,6 +309,110 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   }>({ checked: false, exists: false, sizeBytes: 0 });
   const [copiedApkLink, setCopiedApkLink] = useState(false);
   const apkFileInputRef = React.useRef<HTMLInputElement>(null);
+  const linkPreviewFileInputRef = React.useRef<HTMLInputElement>(null);
+  const [isFittingLinkPreview, setIsFittingLinkPreview] = useState(false);
+  const [linkPreviewNotice, setLinkPreviewNotice] = useState<string | null>(null);
+  const PREVIEW_LINKS_STORAGE_KEY = 'zuzika_preview_links_v1';
+  const [previewLinks, setPreviewLinks] = useState<LinkPreviewVariant[]>(() => {
+    try {
+      const raw = localStorage.getItem(PREVIEW_LINKS_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed
+            .filter((item) => item && typeof item.id === 'string' && typeof item.imageUrl === 'string')
+            .sort((a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0))
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [latestGeneratedLinkId, setLatestGeneratedLinkId] = useState<string | null>(null);
+  const [copiedVariantLinkId, setCopiedVariantLinkId] = useState<string | null>(null);
+
+  const persistPreviewLinksLocal = React.useCallback((list: LinkPreviewVariant[]) => {
+    const sorted = [...list].sort((a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0));
+    for (const maxItems of [25, 12, 6, 3]) {
+      try {
+        localStorage.setItem(PREVIEW_LINKS_STORAGE_KEY, JSON.stringify(sorted.slice(0, maxItems)));
+        return;
+      } catch {
+        // Trim further if localStorage quota is tight due to base64 data URLs
+      }
+    }
+  }, []);
+
+  // Load saved per-picture preview links from Express API & Firestore when opening Banners section
+  React.useEffect(() => {
+    if (!isAdminUnlocked || activeSection !== 'banners') return;
+    let cancelled = false;
+
+    const loadVariants = async () => {
+      const merged = new Map<string, LinkPreviewVariant>();
+      setPreviewLinks((current) => {
+        for (const item of current) {
+          if (item?.id) merged.set(item.id, item);
+        }
+        return current;
+      });
+
+      // 1. Local Express server DB (available in dev / fullstack runtime)
+      try {
+        const hasBackend = await isBackendStreamAvailable();
+        if (hasBackend && !cancelled) {
+          const res = await fetch('/api/preview-links', { cache: 'no-store' });
+          if (res.ok) {
+            const data = await res.json();
+            const rawLinks = Array.isArray(data?.previewLinks)
+              ? data.previewLinks
+              : Array.isArray(data?.links)
+                ? data.links
+                : [];
+            for (const item of rawLinks) {
+              if (item && typeof item.id === 'string' && typeof item.imageUrl === 'string') {
+                merged.set(item.id, item);
+              }
+            }
+          }
+        }
+      } catch {}
+
+      // 2. Cloud Firestore `linkPreviews` collection (cross-device / static build persistence)
+      try {
+        const snap = await getDocs(collection(db, 'linkPreviews'));
+        if (!cancelled) {
+          snap.forEach((docSnap) => {
+            const d = docSnap.data() as any;
+            const id = String(d?.id || docSnap.id || '').trim();
+            const imageUrl = String(d?.imageUrl || '').trim();
+            if (id && imageUrl) {
+              merged.set(id, {
+                id,
+                imageUrl,
+                title: d?.title ? String(d.title) : 'SUZIKA Call Pic – HD Photo Gallery & Video Reels',
+                description: d?.description
+                  ? String(d.description)
+                  : 'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.',
+                createdAtMs: Number(d?.createdAtMs) || Date.now(),
+              });
+            }
+          });
+        }
+      } catch {}
+
+      if (cancelled || merged.size === 0) return;
+      const sorted = Array.from(merged.values()).sort(
+        (a, b) => (Number(b.createdAtMs) || 0) - (Number(a.createdAtMs) || 0)
+      );
+      setPreviewLinks(sorted);
+      persistPreviewLinksLocal(sorted);
+    };
+
+    loadVariants();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdminUnlocked, activeSection, persistPreviewLinksLocal]);
 
   // Sync tempBanner whenever bannerConfig loads/updates from Firestore
   React.useEffect(() => {
@@ -476,6 +605,169 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     setTimeout(() => setBannerSaveNotice(false), 3500);
   };
 
+  const createPreviewLinkVariant = async (
+    imageUrl: string,
+    titleStr?: string,
+    descStr?: string
+  ): Promise<LinkPreviewVariant> => {
+    const now = Date.now();
+    const id = `p-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const resolvedImageUrl = (imageUrl || '').trim() || '/link-preview-v4.jpg';
+    const resolvedTitle =
+      (titleStr || '').trim() || 'SUZIKA Call Pic – HD Photo Gallery & Video Reels';
+    const resolvedDesc =
+      (descStr || '').trim() ||
+      'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.';
+
+    const variant: LinkPreviewVariant = {
+      id,
+      imageUrl: resolvedImageUrl,
+      title: resolvedTitle,
+      description: resolvedDesc,
+      createdAtMs: now,
+    };
+
+    setPreviewLinks((prev) => {
+      const next = [variant, ...prev.filter((item) => item.id !== variant.id)];
+      persistPreviewLinksLocal(next);
+      return next;
+    });
+    setLatestGeneratedLinkId(variant.id);
+
+    // Sync to local Express backend (if running) & Firestore in background
+    void (async () => {
+      try {
+        if (await isBackendStreamAvailable()) {
+          await fetch('/api/save-preview-link', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ link: variant }),
+          });
+        }
+      } catch {}
+      try {
+        await saveDocToFirestoreReliable(
+          'linkPreviews',
+          variant.id,
+          cleanFirestoreDoc(variant)
+        );
+      } catch {}
+    })();
+
+    return variant;
+  };
+
+  const handleDeletePreviewLink = async (linkId: string) => {
+    soundFX.playPop();
+    setPreviewLinks((prev) => {
+      const next = prev.filter((item) => item.id !== linkId);
+      persistPreviewLinksLocal(next);
+      return next;
+    });
+    if (latestGeneratedLinkId === linkId) {
+      setLatestGeneratedLinkId(null);
+    }
+    try {
+      await deleteDoc(doc(db, 'linkPreviews', linkId));
+    } catch {}
+    try {
+      if (await isBackendStreamAvailable()) {
+        await fetch(`/api/preview-link/${encodeURIComponent(linkId)}`, {
+          method: 'DELETE',
+        });
+      }
+    } catch {}
+  };
+
+  const handleCopyVariantUrl = async (variant: LinkPreviewVariant) => {
+    soundFX.playPop();
+    const url = buildPreviewVariantUrl(variant.id, tempBanner.customShareUrl);
+    await copyToClipboard(url);
+    setCopiedVariantLinkId(variant.id);
+    setLinkPreviewNotice(`✓ নতুন লিংক কপি হয়েছে: ${url}`);
+    window.setTimeout(() => {
+      setCopiedVariantLinkId((cur) => (cur === variant.id ? null : cur));
+    }, 2200);
+  };
+
+  const handleLinkPreviewFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      setIsFittingLinkPreview(true);
+      setLinkPreviewNotice('ছবিটি ১২০০×৬৩০ Fit Preview সাইজে সাজিয়ে নতুন লিংক তৈরি হচ্ছে...');
+      const fittedDataUrl = await fitImageForLinkPreview(file);
+      const updatedConfig: AppBannerConfig = {
+        ...tempBanner,
+        linkPreviewImageUrl: fittedDataUrl,
+        linkPreviewUpdatedAt: Date.now(),
+      };
+      setTempBanner(updatedConfig);
+      onUpdateBannerConfig(updatedConfig);
+      const created = await createPreviewLinkVariant(
+        fittedDataUrl,
+        updatedConfig.linkPreviewTitle,
+        updatedConfig.linkPreviewDescription
+      );
+      const uniqueUrl = buildPreviewVariantUrl(created.id, updatedConfig.customShareUrl);
+      await copyToClipboard(uniqueUrl).catch(() => {});
+      soundFX.playSuccess();
+      setLinkPreviewNotice(`✓ নতুন ছবি দিয়ে ইউনিক লিংক তৈরি ও কপি হয়েছে: ${uniqueUrl}`);
+    } catch (err: any) {
+      setLinkPreviewNotice(err?.message || 'ছবিটি প্রসেস করা যায়নি। অন্য ছবি চেষ্টা করুন।');
+    } finally {
+      setIsFittingLinkPreview(false);
+      if (linkPreviewFileInputRef.current) linkPreviewFileInputRef.current.value = '';
+    }
+  };
+
+  const handlePickGalleryPhotoForPreview = async (photoUrl: string) => {
+    if (!photoUrl) return;
+    try {
+      setIsFittingLinkPreview(true);
+      setLinkPreviewNotice('গ্যালারির ছবিটি ১২০০×৬৩০ Fit Preview করে নতুন লিংক তৈরি হচ্ছে...');
+      let resolvedUrl = photoUrl;
+      try {
+        resolvedUrl = await fitImageForLinkPreview(photoUrl);
+      } catch {
+        resolvedUrl = photoUrl;
+      }
+      const updatedConfig: AppBannerConfig = {
+        ...tempBanner,
+        linkPreviewImageUrl: resolvedUrl,
+        linkPreviewUpdatedAt: Date.now(),
+      };
+      setTempBanner(updatedConfig);
+      onUpdateBannerConfig(updatedConfig);
+      const created = await createPreviewLinkVariant(
+        resolvedUrl,
+        updatedConfig.linkPreviewTitle,
+        updatedConfig.linkPreviewDescription
+      );
+      const uniqueUrl = buildPreviewVariantUrl(created.id, updatedConfig.customShareUrl);
+      await copyToClipboard(uniqueUrl).catch(() => {});
+      soundFX.playSuccess();
+      setLinkPreviewNotice(`✓ গ্যালারির ছবি দিয়ে নতুন ইউনিক লিংক তৈরি ও কপি হয়েছে: ${uniqueUrl}`);
+    } finally {
+      setIsFittingLinkPreview(false);
+    }
+  };
+
+  const handleResetLinkPreview = () => {
+    soundFX.playPop();
+    const updatedConfig: AppBannerConfig = {
+      ...tempBanner,
+      linkPreviewImageUrl: '',
+      linkPreviewTitle: 'SUZIKA Call Pic – HD Photo Gallery & Video Reels',
+      linkPreviewDescription:
+        'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.',
+      linkPreviewUpdatedAt: Date.now(),
+    };
+    setTempBanner(updatedConfig);
+    onUpdateBannerConfig(updatedConfig);
+    setLinkPreviewNotice('✓ ডিফল্ট ফিট প্রিভিউ ছবিতে (ফটো #04) রিসেট করা হয়েছে।');
+  };
+
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -550,39 +842,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             >
               ড্যাশবোর্ড আনলক করুন
             </button>
-
-            {/* PC Admin Direct Link */}
-            <div className="mt-4 pt-4 border-t border-[#252a3d] text-left space-y-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#00d2ff]">
-                <Monitor className="w-3.5 h-3.5" />
-                <span>কম্পিউটার / PC কন্ট্রোল লিংক:</span>
-              </div>
-              <div className="flex items-center gap-2 p-2 rounded-xl bg-[#0b0e18] border border-[#252a3d]">
-                <input
-                  type="text"
-                  readOnly
-                  value={`${typeof window !== 'undefined' ? window.location.origin : ''}/admin`}
-                  className="w-full bg-transparent text-[11px] text-[#9da4b8] font-mono outline-none select-all"
-                />
-                <button
-                  type="button"
-                  onClick={async () => {
-                    soundFX.playPop();
-                    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://ais-pre-xxnlcelsjsskkuifh3xj2g-772740332293.asia-northeast1.run.app';
-                    const pcUrl = `${origin}/?tab=admin`;
-                    await copyToClipboard(pcUrl);
-                    setCopiedPcLink(true);
-                    setTimeout(() => setCopiedPcLink(false), 2500);
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-[#8b4dff]/25 hover:bg-[#8b4dff]/40 text-[#8b4dff] text-[11px] font-bold shrink-0 transition-colors"
-                >
-                  {copiedPcLink ? 'কপি হয়েছে ✓' : 'কপি করুন'}
-                </button>
-              </div>
-              <p className="text-[10px] text-[#9da4b8]/70 leading-relaxed">
-                * এই লিংক কম্পিউটারের ব্রাউজারে খুললে অ্যাডমিন প্যানেল আসবে এবং পাসকোড দিলেই আনলক হবে।
-              </p>
-            </div>
 
             {onNavigateTab && (
               <button
@@ -882,16 +1141,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         <div className="space-y-4 animate-in fade-in">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[#252a3d]">
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="font-display font-bold text-base text-white">
                   নিবন্ধিত ইউজার তালিকা ({registeredUsers.length} জন)
                 </h2>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 font-bold border border-emerald-500/30">
-                  লাইভ মেম্বার ডাটাবেজ
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/35 flex items-center gap-1">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Active: {registeredUsers.filter(isUserCurrentlyActive).length} জন</span>
                 </span>
               </div>
               <p className="text-xs text-[#9da4b8] mt-0.5">
-                যে সকল ইউজার তাদের নাম ও মোবাইল নম্বর দিয়ে একাউন্ট তৈরি করেছেন।
+                নতুন অ্যাকাউন্ট খোলা ইউজার সবার উপরে থাকবে। যে ইউজার এখন অ্যাপ ব্যবহার করছে শুধু তার Active চিহ্ন থাকবে, অ্যাপে না থাকলে Offline দেখাবে।
               </p>
             </div>
 
@@ -915,7 +1175,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </p>
             </div>
           ) : (() => {
-            const filteredUsers = registeredUsers.filter((u) => {
+            const sortedUsers = [...registeredUsers].sort(
+              (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
+            );
+            const filteredUsers = sortedUsers.filter((u) => {
               if (!userSearchQuery.trim()) return true;
               const q = userSearchQuery.toLowerCase();
               return (
@@ -927,28 +1190,56 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             return (
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {displayedUsers.map((u) => (
+                {displayedUsers.map((u) => {
+                  const isUserActive = isUserCurrentlyActive(u);
+                  const exactJoined = u.createdAtMs && u.createdAtMs > 0
+                    ? formatExactDateTime(u.createdAtMs)
+                    : (u.joinedDate && !/just now|recent/i.test(u.joinedDate) ? u.joinedDate : 'তারিখ অজানা');
+                  const activeText = formatActiveTime(u.lastActiveAtMs || u.createdAtMs);
+                  return (
                   <div
                     key={u.id}
-                    className="p-4 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-all space-y-3 relative overflow-hidden"
+                    className={`p-4 rounded-2xl bg-[#111522] border transition-all space-y-3 relative overflow-hidden ${
+                      isUserActive ? 'border-emerald-500/35 hover:border-emerald-400/60' : 'border-[#252a3d] hover:border-[#ff35bb]/40'
+                    }`}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-3 min-w-0">
-                        {u.avatarUrl ? (
-                          <img
-                            src={u.avatarUrl}
-                            alt={u.name}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-11 h-11 rounded-full object-cover border border-[#ff35bb]"
-                          />
-                        ) : (
-                          <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] flex items-center justify-center text-white font-bold text-sm shadow-md">
-                            {u.avatarText || u.name?.charAt(0).toUpperCase() || 'U'}
-                          </div>
-                        )}
+                        <div className="relative shrink-0">
+                          {u.avatarUrl ? (
+                            <img
+                              src={u.avatarUrl}
+                              alt={u.name}
+                              loading="lazy"
+                              decoding="async"
+                              className="w-11 h-11 rounded-full object-cover border border-[#ff35bb]"
+                            />
+                          ) : (
+                            <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] flex items-center justify-center text-white font-bold text-sm shadow-md">
+                              {u.avatarText || u.name?.charAt(0).toUpperCase() || 'U'}
+                            </div>
+                          )}
+                          {isUserActive && (
+                            <span
+                              title="এখন অ্যাপে সক্রিয়"
+                              className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#111522] bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"
+                            />
+                          )}
+                        </div>
                         <div className="min-w-0">
-                          <h4 className="font-bold text-sm text-white truncate">{u.name}</h4>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <h4 className="font-bold text-sm text-white truncate">{u.name}</h4>
+                            {isUserActive ? (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold border bg-emerald-500/15 text-emerald-300 border-emerald-500/35">
+                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                <span>Active</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold border bg-slate-800/70 text-slate-400 border-slate-700/60">
+                                Offline
+                              </span>
+                            )}
+                          </div>
                           <div className="flex items-center gap-1 text-xs text-emerald-300 font-mono mt-0.5">
                             <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
                             <span>{u.phone}</span>
@@ -971,11 +1262,23 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       )}
                     </div>
 
-                    <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between text-[11px] text-[#9da4b8]">
-                      <span>যোগদান: {u.joinedDate || 'Recent'}</span>
-                      <span className="text-[#ff35bb] font-bold">
-                        ♥ {(u.likedPhotoIds || []).length} লাইক
-                      </span>
+                    <div className="pt-2 border-t border-[#252a3d] flex flex-col gap-1 text-[11px] text-[#9da4b8]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#c7d2fe]">যোগদান: <strong className="text-white font-semibold">{exactJoined}</strong></span>
+                        <span className="text-[#ff35bb] font-bold shrink-0">
+                          ♥ {(u.likedPhotoIds || []).length} লাইক
+                        </span>
+                      </div>
+                      {(isUserActive || activeText) && (
+                        <div className={`text-[10px] flex items-center gap-1 ${isUserActive ? 'text-emerald-300' : 'text-[#9da4b8]'}`}>
+                          <Clock className={`w-3 h-3 shrink-0 ${isUserActive ? 'text-emerald-400' : 'text-slate-400'}`} />
+                          <span>
+                            {isUserActive
+                              ? 'এখন অ্যাপে সক্রিয় আছেন'
+                              : `সর্বশেষ সক্রিয়: ${activeText}`}
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]">
@@ -1009,7 +1312,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
               {filteredUsers.length > visibleAdminUsers && (
                 <button
@@ -1099,83 +1403,151 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="space-y-2">
             {displayedAdminPhotos.map((photo, pIdx) => {
                 const isBroken = brokenPhotoIds.has(photo.id) || !photo.imageUrl || photo.imageUrl.trim() === '' || photo.imageUrl.startsWith('blob:');
+                const blurMode = getAdminPhotoBlurMode(photo, bannerConfig);
+                const isBlurred = blurMode !== 'none';
+                const coinPrice = getMediaCoinPrice(photo, bannerConfig);
                 return (
                 <div
                   key={photo.id ? `admin-p-${photo.id}` : `admin-p-slot-${photo.slotNumber}-${pIdx}`}
-                  className={`p-3 rounded-2xl bg-[#111522] border flex items-center justify-between gap-3 transition-all ${
-                    isBroken ? 'border-amber-500/35 hover:border-amber-400/60' : 'border-[#252a3d] hover:border-[#ff35bb]/30'
+                  className={`p-2.5 sm:p-3 rounded-2xl bg-[#111522] border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-all ${
+                    isBroken
+                      ? 'border-amber-500/35 hover:border-amber-400/60'
+                      : blurMode === 'coin'
+                      ? 'border-amber-500/40 hover:border-amber-400/70'
+                      : blurMode === 'blur'
+                      ? 'border-[#ff35bb]/35 hover:border-[#ff35bb]/60'
+                      : 'border-[#252a3d] hover:border-[#ff35bb]/30'
                   }`}
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
                     {photo.imageUrl && photo.imageUrl.trim() !== '' && !photo.imageUrl.startsWith('blob:') ? (
-                      <img
-                        src={photo.imageUrl}
-                        alt={photo.title || 'Photo'}
-                        loading="lazy"
-                        decoding="async"
-                        referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          setBrokenPhotoIds((prev) => {
-                            if (prev.has(photo.id)) return prev;
-                            const next = new Set(prev);
-                            next.add(photo.id);
-                            return next;
-                          });
-                          handleImageFallback(e, getPhotoFallbackUrl(photo.slotNumber || pIdx + 1));
-                        }}
-                        className="w-12 h-12 rounded-xl object-cover border border-[#252a3d] shrink-0"
-                      />
+                      <div className="relative w-12 h-12 rounded-xl overflow-hidden border border-[#252a3d] shrink-0 bg-[#0b0e18]">
+                        <img
+                          src={photo.imageUrl}
+                          alt={photo.title || 'Photo'}
+                          loading="lazy"
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            setBrokenPhotoIds((prev) => {
+                              if (prev.has(photo.id)) return prev;
+                              const next = new Set(prev);
+                              next.add(photo.id);
+                              return next;
+                            });
+                            handleImageFallback(e, getPhotoFallbackUrl(photo.slotNumber || pIdx + 1));
+                          }}
+                          className={`w-full h-full object-cover transition-all ${
+                            isBlurred ? 'blur-[3px] scale-110 opacity-65' : ''
+                          }`}
+                        />
+                        {isBlurred && (
+                          <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
+                            {blurMode === 'coin' ? (
+                              <Coins className="w-4 h-4 text-amber-300 drop-shadow" />
+                            ) : (
+                              <EyeOff className="w-4 h-4 text-[#ff80d5] drop-shadow" />
+                            )}
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <div className="w-12 h-12 rounded-xl bg-[#1b2138] border border-amber-500/40 shrink-0 flex items-center justify-center text-[10px] text-amber-400 font-bold">
                         #{photo.slotNumber || pIdx + 1}
                       </div>
                     )}
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="font-mono-numbers text-[10px] font-bold text-[#ff35bb] px-1.5 py-0.2 rounded bg-[#ff35bb]/15">
                           Slot #{String(photo.slotNumber || pIdx + 1).padStart(3, '0')}
                         </span>
                         <h4 className="font-bold text-xs text-white truncate">{photo.title || `Slot #${photo.slotNumber}`}</h4>
+                        {blurMode === 'coin' && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                            🪙 {coinPrice} কয়েন লক
+                          </span>
+                        )}
+                        {blurMode === 'blur' && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#ff35bb]/15 text-[#ff80d5] border border-[#ff35bb]/35">
+                            শুধু ব্লার
+                          </span>
+                        )}
                         {isBroken && (
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                             ফাইল নেই — পুনরায় দিন
                           </span>
                         )}
                       </div>
-                      <p className="text-[11px] text-[#9da4b8] mt-0.5">
+                      <p className="text-[11px] text-[#9da4b8] mt-0.5 truncate">
                         {photo.category || 'Glamour'} · {formatLikes(photo.likes, photo.slotNumber, photo.id)} likes · {(photo.comments || []).length} comments · by {photo.author || 'Creator'}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => {
                         soundFX.playPop();
-                        const updated: PhotoItem = { ...photo, isLocked: !photo.isLocked };
+                        const nextMode = blurMode === 'coin' ? 'none' : 'coin';
+                        if (nextMode === 'coin') {
+                          revokeMediaUnlock(photo.id);
+                        }
+                        const updated: PhotoItem = {
+                          ...photo,
+                          blurMode: nextMode,
+                          isLocked: nextMode === 'coin',
+                          ...(nextMode === 'coin' ? { coinPrice } : {}),
+                        };
                         onEditPhoto(updated);
                       }}
-                      className={`p-2 rounded-xl border text-xs font-semibold flex items-center gap-1 transition-all ${
-                        photo.isLocked
-                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                          : 'bg-[#151a2d] text-[#9da4b8] hover:text-white border-[#252a3d]'
+                      className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 ${
+                        blurMode === 'coin'
+                          ? 'bg-amber-500/25 text-amber-300 border-amber-400/60 shadow-sm shadow-amber-500/20'
+                          : 'bg-[#151a2d] text-[#d5cce7] hover:text-amber-300 hover:border-amber-500/45 border-[#252a3d]'
                       }`}
-                      title={photo.isLocked ? 'আনলক করুন' : 'লক করুন (Watch Ad to Unlock)'}
+                      title={blurMode === 'coin' ? 'কয়েন লক বন্ধ করুন' : `কয়েন লক ব্লার চালু করুন (${coinPrice} Coins)`}
                     >
-                      {photo.isLocked ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Unlock className="w-3.5 h-3.5" />}
-                      <span className="hidden sm:inline">{photo.isLocked ? 'Locked' : 'Unlocked'}</span>
+                      <Coins className={`w-3.5 h-3.5 ${blurMode === 'coin' ? 'text-amber-300' : 'text-amber-400/80'}`} />
+                      <span>{blurMode === 'coin' ? `কয়েন লক (${coinPrice})` : 'কয়েন লক'}</span>
                     </button>
 
                     <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        const nextMode = blurMode === 'blur' ? 'none' : 'blur';
+                        if (nextMode === 'blur') {
+                          revokeMediaUnlock(photo.id);
+                        }
+                        const updated: PhotoItem = {
+                          ...photo,
+                          blurMode: nextMode,
+                          isLocked: false,
+                        };
+                        onEditPhoto(updated);
+                      }}
+                      className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 ${
+                        blurMode === 'blur'
+                          ? 'bg-[#ff35bb]/25 text-[#ff9ce0] border-[#ff35bb]/60 shadow-sm shadow-[#ff35bb]/20'
+                          : 'bg-[#151a2d] text-[#d5cce7] hover:text-[#ff9ce0] hover:border-[#ff35bb]/45 border-[#252a3d]'
+                      }`}
+                      title={blurMode === 'blur' ? 'শুধু ব্লার বন্ধ করুন' : 'শুধু ব্লার করুন (কয়েন লক ছাড়া)'}
+                    >
+                      <EyeOff className={`w-3.5 h-3.5 ${blurMode === 'blur' ? 'text-[#ff80d5]' : 'text-[#9da4b8]'}`} />
+                      <span>শুধু ব্লার</span>
+                    </button>
+
+                    <button
+                      type="button"
                       onClick={() => {
                         soundFX.playPop();
                         setEditingPhoto({ ...photo });
                       }}
-                      className="p-2 rounded-xl bg-[#151a2d] hover:bg-[#202742] text-[#00d2ff] border border-[#252a3d] text-xs font-semibold flex items-center gap-1"
+                      className="px-2 py-1.5 rounded-xl bg-[#151a2d] hover:bg-[#202742] text-[#00d2ff] border border-[#252a3d] text-[11px] font-semibold flex items-center gap-1"
                     >
                       <Edit3 className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Edit</span>
+                      <span>Edit</span>
                     </button>
 
                     <button
@@ -1184,11 +1556,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         soundFX.playPop();
                         onDeletePhoto(photo.id);
                       }}
-                      className="p-2 rounded-xl bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-xs font-semibold flex items-center gap-1 transition-all active:scale-95"
+                      className="px-2 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-[11px] font-semibold flex items-center gap-1 transition-all active:scale-95"
                       title="সরাসরি ফটো স্লট মুছুন"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Delete</span>
+                      <span>Delete</span>
                     </button>
                   </div>
                 </div>
@@ -1272,35 +1644,76 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <div className="space-y-2">
             {videos.slice(0, visibleAdminVideos).map((video, vIdx) => {
               const isVideoBroken = brokenVideoIds.has(video.id);
+              const blurMode = getAdminVideoBlurMode(video, bannerConfig);
+              const isBlurred = blurMode !== 'none';
+              const coinPrice = getMediaCoinPrice(video, bannerConfig);
               return (
               <div
                 key={video.id ? `admin-v-${video.id}` : `admin-v-slot-${video.slotNumber}-${vIdx}`}
-                className={`p-3 rounded-2xl bg-[#111522] border flex items-center justify-between gap-3 transition-all ${
-                  isVideoBroken ? 'border-amber-500/40 hover:border-amber-400/60' : 'border-[#252a3d] hover:border-[#8b4dff]/30'
+                className={`p-2.5 sm:p-3 rounded-2xl bg-[#111522] border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 transition-all ${
+                  isVideoBroken
+                    ? 'border-amber-500/40 hover:border-amber-400/60'
+                    : blurMode === 'coin'
+                    ? 'border-amber-500/40 hover:border-amber-400/70'
+                    : blurMode === 'blur'
+                    ? 'border-[#ff35bb]/35 hover:border-[#ff35bb]/60'
+                    : 'border-[#252a3d] hover:border-[#8b4dff]/30'
                 }`}
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <div className="flex items-center gap-3 min-w-0 flex-1">
                   {video.thumbnailUrl && video.thumbnailUrl.trim() !== '' && !video.thumbnailUrl.startsWith('blob:') ? (
-                    <img
-                      src={video.thumbnailUrl}
-                      alt={video.title || 'Video'}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      onError={(e) => handleImageFallback(e, getVideoThumbnailFallbackUrl(video.slotNumber || vIdx + 1))}
-                      className="w-16 h-11 rounded-xl object-cover border border-[#252a3d] shrink-0"
-                    />
+                    <div className="relative w-16 h-11 rounded-xl overflow-hidden border border-[#252a3d] shrink-0 bg-[#0b0e18]">
+                      <img
+                        src={video.thumbnailUrl}
+                        alt={video.title || 'Video'}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        onError={(e) => handleImageFallback(e, getVideoThumbnailFallbackUrl(video.slotNumber || vIdx + 1))}
+                        className={`w-full h-full object-cover transition-all ${
+                          isBlurred ? 'blur-[3px] scale-110 opacity-65' : ''
+                        }`}
+                      />
+                      {isBlurred && (
+                        <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
+                          {blurMode === 'coin' ? (
+                            <Coins className="w-4 h-4 text-amber-300 drop-shadow" />
+                          ) : (
+                            <EyeOff className="w-4 h-4 text-[#ff80d5] drop-shadow" />
+                          )}
+                        </div>
+                      )}
+                    </div>
                   ) : (
-                    <div className="w-16 h-11 rounded-xl bg-[#1b2138] border border-[#252a3d] shrink-0 flex items-center justify-center text-[10px] text-[#8b4dff] font-bold">
-                      #{video.slotNumber || vIdx + 1}
+                    <div className="w-16 h-11 rounded-xl bg-[#1b2138] border border-[#252a3d] shrink-0 flex items-center justify-center text-[10px] text-[#8b4dff] font-bold relative overflow-hidden">
+                      <span>#{video.slotNumber || vIdx + 1}</span>
+                      {isBlurred && (
+                        <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
+                          {blurMode === 'coin' ? (
+                            <Coins className="w-3.5 h-3.5 text-amber-300" />
+                          ) : (
+                            <EyeOff className="w-3.5 h-3.5 text-[#ff80d5]" />
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="font-mono-numbers text-[10px] font-bold text-[#8b4dff] px-1.5 py-0.2 rounded bg-[#8b4dff]/15">
                         Slot #{String(video.slotNumber || vIdx + 1).padStart(2, '0')}
                       </span>
                       <h4 className="font-bold text-xs text-white truncate">{video.title || `Video #${video.slotNumber}`}</h4>
+                      {blurMode === 'coin' && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                          🪙 {coinPrice} কয়েন লক
+                        </span>
+                      )}
+                      {blurMode === 'blur' && (
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#ff35bb]/15 text-[#ff80d5] border border-[#ff35bb]/35">
+                          শুধু ব্লার
+                        </span>
+                      )}
                       {isVideoBroken ? (
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
                           ফাইল নেই — পুনরায় দিন
@@ -1317,48 +1730,84 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => {
                       soundFX.playPop();
-                      const updated: VideoItem = { ...video, isLocked: !video.isLocked };
+                      const nextMode = blurMode === 'coin' ? 'none' : 'coin';
+                      if (nextMode === 'coin') {
+                        revokeMediaUnlock(video.id);
+                      }
+                      const updated: VideoItem = {
+                        ...video,
+                        blurMode: nextMode,
+                        isLocked: nextMode === 'coin',
+                        ...(nextMode === 'coin' ? { coinPrice } : {}),
+                      };
                       onEditVideo(updated);
                     }}
-                    className={`p-2 rounded-xl border text-xs font-semibold flex items-center gap-1 transition-all ${
-                      video.isLocked
-                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                        : 'bg-[#151a2d] text-[#9da4b8] hover:text-white border-[#252a3d]'
+                    className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 ${
+                      blurMode === 'coin'
+                        ? 'bg-amber-500/25 text-amber-300 border-amber-400/60 shadow-sm shadow-amber-500/20'
+                        : 'bg-[#151a2d] text-[#d5cce7] hover:text-amber-300 hover:border-amber-500/45 border-[#252a3d]'
                     }`}
-                    title={video.isLocked ? 'আনলক করুন' : 'লক করুন (Watch Ad to Unlock)'}
+                    title={blurMode === 'coin' ? 'কয়েন লক বন্ধ করুন' : `কয়েন লক ব্লার চালু করুন (${coinPrice} Coins)`}
                   >
-                    {video.isLocked ? <Lock className="w-3.5 h-3.5 text-amber-400" /> : <Unlock className="w-3.5 h-3.5" />}
-                    <span className="hidden sm:inline">{video.isLocked ? 'Locked' : 'Unlocked'}</span>
+                    <Coins className={`w-3.5 h-3.5 ${blurMode === 'coin' ? 'text-amber-300' : 'text-amber-400/80'}`} />
+                    <span>{blurMode === 'coin' ? `কয়েন লক (${coinPrice})` : 'কয়েন লক'}</span>
                   </button>
 
                   <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playPop();
+                      const nextMode = blurMode === 'blur' ? 'none' : 'blur';
+                      if (nextMode === 'blur') {
+                        revokeMediaUnlock(video.id);
+                      }
+                      const updated: VideoItem = {
+                        ...video,
+                        blurMode: nextMode,
+                        isLocked: false,
+                      };
+                      onEditVideo(updated);
+                    }}
+                    className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95 ${
+                      blurMode === 'blur'
+                        ? 'bg-[#ff35bb]/25 text-[#ff9ce0] border-[#ff35bb]/60 shadow-sm shadow-[#ff35bb]/20'
+                        : 'bg-[#151a2d] text-[#d5cce7] hover:text-[#ff9ce0] hover:border-[#ff35bb]/45 border-[#252a3d]'
+                    }`}
+                    title={blurMode === 'blur' ? 'শুধু ব্লার বন্ধ করুন' : 'শুধু ব্লার করুন (কয়েন লক ছাড়া)'}
+                  >
+                    <EyeOff className={`w-3.5 h-3.5 ${blurMode === 'blur' ? 'text-[#ff80d5]' : 'text-[#9da4b8]'}`} />
+                    <span>শুধু ব্লার</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => {
                       soundFX.playPop();
                       setEditingVideo({ ...video });
                     }}
-                    className="p-2 rounded-xl bg-[#151a2d] hover:bg-[#202742] text-[#00d2ff] border border-[#252a3d] text-xs font-semibold flex items-center gap-1"
+                    className="px-2 py-1.5 rounded-xl bg-[#151a2d] hover:bg-[#202742] text-[#00d2ff] border border-[#252a3d] text-[11px] font-semibold flex items-center gap-1"
                   >
                     <Edit3 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Edit</span>
+                    <span>Edit</span>
                   </button>
 
-                    <button
-                      type="button"
-                      onClick={() => {
-                        soundFX.playPop();
-                        onDeleteVideo(video.id);
-                      }}
-                      className="p-2 rounded-xl bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-xs font-semibold flex items-center gap-1 transition-all active:scale-95"
-                      title="সরাসরি ভিডিও স্লট মুছুন"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Delete</span>
-                    </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playPop();
+                      onDeleteVideo(video.id);
+                    }}
+                    className="px-2 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-[11px] font-semibold flex items-center gap-1 transition-all active:scale-95"
+                    title="সরাসরি ভিডিও স্লট মুছুন"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Delete</span>
+                  </button>
                 </div>
               </div>
               );
@@ -2381,12 +2830,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-xs text-[#9da4b8] block mb-1">Adsterra Banner Zone Key (320x50 / 300x250)</label>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Adsterra Banner Zone Key (শুধু 32-অক্ষরের Key, কোনো লিংক নয়)</label>
                   <input
                     type="text"
                     value={tempBanner.adsterraBannerKey || ''}
                     onChange={(e) => setTempBanner({ ...tempBanner, adsterraBannerKey: e.target.value })}
-                    placeholder="e.g. a1b2c3d4e5f67890... (highperformanceformat key)"
+                    placeholder="যেমন: 7582598bfa55ed10e25bb7bba1896fab"
                     className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
                   />
                 </div>
@@ -2401,7 +2850,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-xs text-[#9da4b8] block mb-1">Direct Web Banner Image URL (ঐচ্ছিক)</label>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Direct Web Banner Image URL (শুধু ছবির .jpg/.png লিংক)</label>
                   <input
                     type="url"
                     value={tempBanner.webBannerImageUrl || ''}
@@ -2617,14 +3066,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </div>
           </div>
 
-          {/* Setup Guide Accordion */}
-          <div className="p-4 rounded-2xl bg-[#0f1426] border border-[#2d3755] text-xs text-[#9da4b8] space-y-2">
-            <strong className="text-white block font-display">Where to Paste Your Real Google AdMob IDs:</strong>
-            <ol className="list-decimal list-inside space-y-1 text-[11px] leading-relaxed">
-              <li>In this <strong>Admin Panel</strong>: Paste your approved AdMob App ID and Ad Unit IDs in the fields above and tap &ldquo;Save Settings&rdquo;.</li>
-              <li>In your <strong>Android APK project</strong>: In <code className="text-amber-300">android/app/src/main/AndroidManifest.xml</code>, update the <code className="text-amber-300">&lt;meta-data android:name=&quot;com.google.android.gms.ads.APPLICATION_ID&quot; ... /&gt;</code> with your real App ID.</li>
-              <li>In your <strong>Flutter code</strong>: In <code className="text-amber-300">lib/admob_service.dart</code>, the service reads the real IDs directly or falls back to official test IDs when in test mode.</li>
-            </ol>
+          {/* Setup Guide */}
+          <div className="p-4 rounded-2xl bg-[#0f1426] border border-[#2d3755] text-xs text-[#9da4b8] space-y-1.5">
+            <strong className="text-white block font-display">Where to Paste Your Real Google AdMob / AdSense IDs:</strong>
+            <p className="text-[11px] leading-relaxed">
+              Paste your approved AdMob App ID / Unit IDs or Google AdSense / Adsterra keys in the fields above and tap &ldquo;Save Real Advertising Settings&rdquo;.
+            </p>
           </div>
 
           {/* Save Button */}
@@ -2814,6 +3261,407 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </span>
               </div>
 
+              {/* WhatsApp / IMO Link Preview Customizer (যেই পিক দিবেন সেটাই প্রিভিউ হবে) */}
+              <div className="p-4 rounded-2xl bg-gradient-to-br from-[#191332] via-[#121528] to-[#0d192b] border border-[#ff35bb]/45 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-[#ff35bb]" />
+                    <label className="text-xs font-black text-white block">
+                      WhatsApp / IMO লিংক প্রিভিউ ছবি সেট করুন (Link Preview Image)
+                    </label>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold">
+                    1200×630 Auto Fit
+                  </span>
+                </div>
+
+                {/* Live WhatsApp / IMO Preview Card Mock */}
+                <div className="rounded-2xl overflow-hidden bg-[#0b0e18] border border-[#2b314d] shadow-xl max-w-md">
+                  <div className="relative aspect-[1200/630] w-full bg-[#080a12] overflow-hidden">
+                    <img
+                      src={(tempBanner.linkPreviewImageUrl || '').trim() || '/link-preview-v4.jpg'}
+                      alt="Link Preview"
+                      className="w-full h-full object-cover"
+                    />
+                    <span className="absolute top-2 right-2 px-2 py-0.5 rounded-full bg-black/70 text-[10px] font-bold text-[#00d2ff] border border-[#00d2ff]/30">
+                      Live Fit Preview
+                    </span>
+                  </div>
+                  <div className="p-3 bg-[#14182a] border-t border-[#252a3d] space-y-1">
+                    <div className="text-xs font-bold text-white line-clamp-1">
+                      {tempBanner.linkPreviewTitle || 'SUZIKA Call Pic – HD Photo Gallery & Video Reels'}
+                    </div>
+                    <div className="text-[11px] text-[#9da4b8] line-clamp-2">
+                      {tempBanner.linkPreviewDescription || 'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.'}
+                    </div>
+                    <div className="text-[10px] text-[#00d2ff] font-mono truncate">
+                      {latestGeneratedLinkId
+                        ? buildPreviewVariantUrl(latestGeneratedLinkId, tempBanner.customShareUrl)
+                        : 'suzika-call-pic.web.app'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Upload New Picture or Reset */}
+                <input
+                  ref={linkPreviewFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleLinkPreviewFileUpload}
+                  className="hidden"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isFittingLinkPreview}
+                    onClick={() => linkPreviewFileInputRef.current?.click()}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-[#ff35bb]/25 hover:opacity-95 active:scale-95 transition-all disabled:opacity-60"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {isFittingLinkPreview ? 'প্রসেস হচ্ছে...' : 'ফোন/পিসি থেকে নতুন পিক দিন'}
+                    </span>
+                  </button>
+
+                  {tempBanner.linkPreviewImageUrl && (
+                    <button
+                      type="button"
+                      onClick={handleResetLinkPreview}
+                      className="px-3 py-2 rounded-xl bg-[#181d30] hover:bg-[#232b45] text-[#9da4b8] hover:text-white text-xs font-semibold border border-[#252a3d] flex items-center gap-1.5 transition-all"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>ডিফল্ট পিকে ফিরুন</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Quick Pick From Uploaded Gallery Photos */}
+                {photos.length > 0 && (
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-bold text-[#9da4b8] block">
+                      অথবা আপনার আপলোড করা গ্যালারি থেকে ১ ক্লিকে প্রিভিউ পিক বেছে নিন:
+                    </span>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {photos.slice(0, 14).map((p) => (
+                        <button
+                          key={`preview-pick-${p.id}`}
+                          type="button"
+                          onClick={() => handlePickGalleryPhotoForPreview(p.imageUrl)}
+                          title={p.title || `Photo #${p.slotNumber}`}
+                          className="relative w-14 h-14 rounded-xl overflow-hidden border border-[#252a3d] hover:border-[#ff35bb] shrink-0 group transition-all active:scale-95"
+                        >
+                          <img
+                            src={p.imageUrl}
+                            alt={p.title || 'Photo'}
+                            loading="lazy"
+                            className="w-full h-full object-cover"
+                          />
+                          <span className="absolute inset-x-0 bottom-0 bg-black/70 text-[9px] text-white font-bold text-center py-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+                            সেট করুন
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Optional Direct URL + Title + Description */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="text-[11px] text-[#9da4b8] block mb-1">
+                      প্রিভিউ টাইটেল (Link Preview Title)
+                    </label>
+                    <input
+                      type="text"
+                      value={tempBanner.linkPreviewTitle ?? ''}
+                      onChange={(e) => setTempBanner({ ...tempBanner, linkPreviewTitle: e.target.value })}
+                      placeholder="SUZIKA Call Pic – HD Photo Gallery & Video Reels"
+                      className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-[#9da4b8] block mb-1">
+                      অথবা ডাইরেক্ট ছবি লিংক (Image URL https://...)
+                    </label>
+                    <input
+                      type="url"
+                      value={
+                        tempBanner.linkPreviewImageUrl && !tempBanner.linkPreviewImageUrl.startsWith('data:')
+                          ? tempBanner.linkPreviewImageUrl
+                          : ''
+                      }
+                      onChange={(e) =>
+                        setTempBanner({
+                          ...tempBanner,
+                          linkPreviewImageUrl: e.target.value.trim(),
+                          linkPreviewUpdatedAt: Date.now(),
+                        })
+                      }
+                      placeholder="https://... (ঐচ্ছিক)"
+                      className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-[#00d2ff]"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-[#9da4b8] block mb-1">
+                    প্রিভিউ বিবরণ (Link Preview Description)
+                  </label>
+                  <input
+                    type="text"
+                    value={tempBanner.linkPreviewDescription ?? ''}
+                    onChange={(e) => setTempBanner({ ...tempBanner, linkPreviewDescription: e.target.value })}
+                    placeholder="SUZIKA Call Pic — Explore our HD photo gallery..."
+                    className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      soundFX.playSuccess();
+                      const next = { ...tempBanner, linkPreviewUpdatedAt: Date.now() };
+                      setTempBanner(next);
+                      onUpdateBannerConfig(next);
+                      const created = await createPreviewLinkVariant(
+                        next.linkPreviewImageUrl || '/link-preview-v4.jpg',
+                        next.linkPreviewTitle,
+                        next.linkPreviewDescription
+                      );
+                      const uniqueUrl = buildPreviewVariantUrl(created.id, next.customShareUrl);
+                      await copyToClipboard(uniqueUrl).catch(() => {});
+                      setLinkPreviewNotice(`✓ সেভ হয়েছে এবং নতুন ইউনিক লিংক তৈরি ও কপি হয়েছে: ${uniqueUrl}`);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>সেভ + নতুন ইউনিক লিংক তৈরি করুন</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      soundFX.playSuccess();
+                      const activeVariant =
+                        (latestGeneratedLinkId &&
+                          previewLinks.find((v) => v.id === latestGeneratedLinkId)) ||
+                        previewLinks[0];
+                      const shareUrl = activeVariant
+                        ? buildPreviewVariantUrl(activeVariant.id, tempBanner.customShareUrl)
+                        : buildPublicShareUrl(
+                            tempBanner.customShareUrl,
+                            tempBanner.linkPreviewUpdatedAt || Date.now()
+                          );
+                      await shareAppWithLogo(
+                        shareUrl,
+                        activeVariant?.imageUrl || tempBanner.linkPreviewImageUrl,
+                        activeVariant?.title || tempBanner.linkPreviewTitle
+                      );
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-[#00d2ff]/20 hover:bg-[#00d2ff]/30 text-[#00d2ff] border border-[#00d2ff]/40 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>ছবিসহ শেয়ার টেস্ট</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      soundFX.playPop();
+                      const shareUrl = buildPublicShareUrl(
+                        tempBanner.customShareUrl,
+                        tempBanner.linkPreviewUpdatedAt || Date.now()
+                      );
+                      await copyToClipboard(shareUrl);
+                      setLinkPreviewNotice(`✓ /xx শেয়ার লিংক কপি হয়েছে: ${shareUrl}`);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-[#181d30] hover:bg-[#232b45] text-white border border-[#252a3d] text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-95"
+                  >
+                    <Copy className="w-3.5 h-3.5 text-[#ff35bb]" />
+                    <span>/xx লিংক কপি</span>
+                  </button>
+                </div>
+
+                {linkPreviewNotice && (
+                  <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-[11px] text-emerald-300 font-semibold leading-relaxed break-all">
+                    {linkPreviewNotice}
+                  </div>
+                )}
+
+                {/* Newly Generated Unique Link Highlight & Saved Per-Picture Links List */}
+                {previewLinks.length > 0 && (
+                  <div className="p-3 rounded-2xl bg-[#0b0e18]/90 border border-[#ff35bb]/35 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Link2 className="w-4 h-4 text-[#ff35bb]" />
+                        <span className="text-xs font-black text-white">
+                          নতুন ছবি দিয়ে তৈরি ইউনিক লিংকসমূহ ({previewLinks.length}টি)
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-bold text-[#00d2ff]">
+                        প্রতিটি ছবির আলাদা আলাদা লিংক
+                      </span>
+                    </div>
+
+                    {(() => {
+                      const featured =
+                        (latestGeneratedLinkId &&
+                          previewLinks.find((v) => v.id === latestGeneratedLinkId)) ||
+                        previewLinks[0];
+                      const featuredUrl = buildPreviewVariantUrl(
+                        featured.id,
+                        tempBanner.customShareUrl
+                      );
+                      return (
+                        <div className="p-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb]/15 via-[#8b4dff]/15 to-[#00d2ff]/15 border border-[#ff35bb]/40 space-y-2">
+                          <div className="flex items-center gap-2.5">
+                            <img
+                              src={featured.imageUrl}
+                              alt={featured.title || 'Preview'}
+                              className="w-16 h-10 rounded-lg object-cover border border-white/15 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <span className="inline-block px-1.5 py-0.5 rounded bg-[#ff35bb]/25 text-[#ff8be0] text-[9px] font-black mb-0.5">
+                                সর্বশেষ নতুন লিংক
+                              </span>
+                              <div className="text-[11px] font-mono text-[#00d2ff] truncate">
+                                {featuredUrl}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleCopyVariantUrl(featured)}
+                              className="px-3 py-1.5 rounded-lg bg-[#ff35bb] hover:bg-[#ff52c6] text-white text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
+                            >
+                              {copiedVariantLinkId === featured.id ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              <span>
+                                {copiedVariantLinkId === featured.id ? 'কপি হয়েছে!' : 'নতুন লিংক কপি করুন'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                soundFX.playSuccess();
+                                await shareAppWithLogo(
+                                  featuredUrl,
+                                  featured.imageUrl,
+                                  featured.title
+                                );
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#00d2ff]/20 hover:bg-[#00d2ff]/30 text-[#00d2ff] border border-[#00d2ff]/40 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
+                            >
+                              <Share2 className="w-3.5 h-3.5" />
+                              <span>ছবিসহ শেয়ার</span>
+                            </button>
+                            <a
+                              href={featuredUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2.5 py-1.5 rounded-lg bg-[#181d30] hover:bg-[#232b45] text-[#9da4b8] hover:text-white border border-[#252a3d] text-[11px] font-semibold flex items-center gap-1 transition-colors"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>খুলুন</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePreviewLink(featured.id)}
+                              title="ডিলিট করুন"
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 text-[11px] font-semibold flex items-center gap-1 transition-all"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>মুছুন</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {previewLinks.length > 1 && (
+                      <div className="max-h-60 overflow-y-auto space-y-1.5 pr-1">
+                        {previewLinks.map((variant) => {
+                          const variantUrl = buildPreviewVariantUrl(
+                            variant.id,
+                            tempBanner.customShareUrl
+                          );
+                          return (
+                            <div
+                              key={variant.id}
+                              className="flex items-center gap-2.5 p-2 rounded-xl bg-[#121628] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-colors"
+                            >
+                              <img
+                                src={variant.imageUrl}
+                                alt={variant.title || variant.id}
+                                loading="lazy"
+                                className="w-14 h-9 rounded-lg object-cover border border-white/10 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[11px] font-bold text-white truncate">
+                                  {variant.title || 'SUZIKA Call Pic'}
+                                </div>
+                                <div className="text-[10px] font-mono text-[#00d2ff] truncate">
+                                  {variantUrl}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyVariantUrl(variant)}
+                                  title="লিংক কপি করুন"
+                                  className="px-2 py-1.5 rounded-lg bg-[#1c2238] hover:bg-[#262f4d] text-white text-[10px] font-bold flex items-center gap-1 transition-all"
+                                >
+                                  {copiedVariantLinkId === variant.id ? (
+                                    <Check className="w-3 h-3 text-emerald-400" />
+                                  ) : (
+                                    <Copy className="w-3 h-3 text-[#ff35bb]" />
+                                  )}
+                                  <span className="hidden sm:inline">
+                                    {copiedVariantLinkId === variant.id ? 'কপিড' : 'কপি'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    soundFX.playSuccess();
+                                    await shareAppWithLogo(
+                                      variantUrl,
+                                      variant.imageUrl,
+                                      variant.title
+                                    );
+                                  }}
+                                  title="ছবিসহ শেয়ার"
+                                  className="p-1.5 rounded-lg bg-[#00d2ff]/15 hover:bg-[#00d2ff]/30 text-[#00d2ff] transition-all"
+                                >
+                                  <Share2 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeletePreviewLink(variant.id)}
+                                  title="ডিলিট করুন"
+                                  className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 transition-all"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <p className="text-[11px] text-[#9da4b8] leading-relaxed">
+                  💡 <strong>প্রতিটি নতুন ছবিতে আলাদা লিংক:</strong> নতুন ছবি সিলেক্ট বা আপলোড করলেই অটোমেটিক একটি ইউনিক <code className="text-[#00d2ff]">/s/...</code> লিংক তৈরি হবে। লাইভ সার্ভারে সাথে সাথেই কাজ করবে; আর <code className="text-white">suzika-call-pic.web.app</code>-এ সব নতুন লিংকের প্রিভিউ সক্রিয় করতে চাইলে একবার <code className="text-[#00d2ff]">npm run build &amp;&amp; firebase deploy --only hosting</code> চালান।
+                </p>
+              </div>
+
               {/* Public App Share Link (জিমেইল ছাড়া সরাসরি শেয়ার লিংক) */}
               <div className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#00d2ff]/40 space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -2831,7 +3679,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         const publicOrigin = window.location.origin.includes('ais-dev-')
                           ? window.location.origin.replace('ais-dev-', 'ais-pre-')
                           : window.location.origin;
-                        setTempBanner({ ...tempBanner, customShareUrl: publicOrigin });
+                        setTempBanner({ ...tempBanner, customShareUrl: `${publicOrigin.replace(/\/+$/, '')}/xx` });
                       }
                     }}
                     className="px-2.5 py-1 rounded-lg bg-[#00d2ff]/20 text-[#00d2ff] hover:bg-[#00d2ff]/30 text-[11px] font-bold border border-[#00d2ff]/40 transition-all active:scale-95"
@@ -2861,9 +3709,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
 
                 <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200/90 space-y-1 leading-relaxed">
-                  <strong className="text-amber-300 block">💡 ইমু/হোয়াটসঅ্যাপে লিংক শেয়ারে নিজস্ব লোগো (SUZIKA Z) দেখানোর নিয়ম:</strong>
+                  <strong className="text-amber-300 block">💡 ইমু/হোয়াটসঅ্যাপে লিংক শেয়ারে প্রিভিউ ছবি দেখানোর নিয়ম:</strong>
                   <p>
-                    AI Studio-এর প্রিভিউ লিংক (<code className="text-white">ais-pre-...run.app</code>) সরাসরি পেস্ট করলে Google প্রাইভেসি গেটওয়ে বাইরে থেকে আসা বটকে আটকে <strong>&quot;Cookie check&quot;</strong> ও Google লোগো দেখায়। মোবাইল থেকে ইমুতে লোগোসহ পাঠাতে অ্যাপের <strong>Share / লোগোসহ শেয়ার করুন</strong> বাটন ব্যবহার করুন, অথবা অ্যাপটি পাবলিক ডোমেইনে (যেমন Firebase Hosting / নিজস্ব ডোমেইন) পাবলিশ করে সেই লিংকটি এখানে সেভ করুন।
+                    AI Studio-এর প্রিভিউ লিংক (<code className="text-white">ais-pre-...run.app</code>) সরাসরি পেস্ট করলে Google প্রাইভেসি গেটওয়ে বাইরে থেকে আসা বটকে আটকে <strong>&quot;Cookie check&quot;</strong> দেখায়। পাবলিক ডোমেইনে (যেমন <code className="text-white">suzika-call-pic.web.app</code>) অথবা অ্যাপের <strong>Share / ছবিসহ শেয়ার করুন</strong> বাটনে সরাসরি প্রিভিউ ছবি দেখাবে।
                   </p>
                 </div>
               </div>
@@ -3250,22 +4098,44 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     key={req.id}
                     className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#252a3d] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                   >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-sm text-white">{req.userName}</span>
-                        <span className="text-xs font-mono text-emerald-300">{req.userPhone}</span>
-                        <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 text-[10px] font-black">
-                          +{req.coins} Coins (৳{req.amountBdt})
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full bg-[#ff35bb]/20 text-[#ff8ce4] text-[10px] font-bold uppercase">
-                          {req.method}
-                        </span>
+                    <div className="flex items-start gap-3 min-w-0">
+                      {req.screenshotUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            soundFX.playPop();
+                            setRechargeScreenshotPreview(req.screenshotUrl || null);
+                          }}
+                          className="relative group shrink-0 rounded-xl overflow-hidden border border-[#00d2ff]/50 hover:border-[#ff35bb] transition-colors cursor-pointer"
+                          title="স্ক্রিনশট বড় করে দেখুন"
+                        >
+                          <img
+                            src={req.screenshotUrl}
+                            alt="Payment Screenshot"
+                            className="w-14 h-14 object-cover"
+                          />
+                          <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                            <Eye className="w-4 h-4 text-white" />
+                          </span>
+                        </button>
+                      )}
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm text-white">{req.userName}</span>
+                          <span className="text-xs font-mono text-emerald-300">{req.userPhone}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 text-[10px] font-black">
+                            +{req.coins} Coins (৳{req.amountBdt})
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-[#ff35bb]/20 text-[#ff8ce4] text-[10px] font-bold uppercase">
+                            {req.method}
+                          </span>
+                        </div>
+                        <div className="text-xs text-[#9da4b8] font-mono">
+                          Proof/TrxID: <span className="text-[#00d2ff] font-bold">{req.trxId}</span>
+                          {req.senderNumber ? ` · Sender: ${req.senderNumber}` : ''} · To: {req.targetNumber}
+                        </div>
+                        <div className="text-[10px] text-[#7c849c]">{req.createdAt}</div>
                       </div>
-                      <div className="text-xs text-[#9da4b8] font-mono">
-                        TrxID: <span className="text-[#00d2ff] font-bold">{req.trxId}</span>
-                        {req.senderNumber ? ` · Sender: ${req.senderNumber}` : ''} · To: {req.targetNumber}
-                      </div>
-                      <div className="text-[10px] text-[#7c849c]">{req.createdAt}</div>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
@@ -3321,6 +4191,35 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
             )}
           </div>
+
+          {rechargeScreenshotPreview && (
+            <div
+              onClick={() => setRechargeScreenshotPreview(null)}
+              className="fixed inset-0 z-[400] bg-black/90 backdrop-blur-md flex items-center justify-center p-4"
+            >
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="relative max-w-md w-full bg-[#111522] border border-[#252a3d] rounded-2xl p-3 space-y-2"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-white">পেমেন্ট স্ক্রিনশট</span>
+                  <button
+                    type="button"
+                    onClick={() => setRechargeScreenshotPreview(null)}
+                    className="w-7 h-7 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
+                    aria-label="Close screenshot preview"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <img
+                  src={rechargeScreenshotPreview}
+                  alt="Recharge Proof Full"
+                  className="w-full max-h-[75vh] object-contain rounded-xl bg-black"
+                />
+              </div>
+            </div>
+          )}
 
           {/* 3. Upload Private Videos (All Select / Batch + Multi-Gallery) or Promote Existing Videos */}
           <div className="p-4 sm:p-5 rounded-3xl bg-[#111522] border border-[#ff35bb]/35 space-y-4">
@@ -3941,13 +4840,21 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     className="hidden"
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
-                      if (!file) return;
+                      if (!file || !editingPhoto) return;
                       try {
-                        const compressed = await compressImageFile(file);
-                        setEditingPhoto({ ...editingPhoto, imageUrl: compressed });
+                        const prepared = await preparePhotoForUpload(editingPhoto.id, file);
+                        setEditingPhoto({
+                          ...editingPhoto,
+                          imageUrl: prepared.imageUrl,
+                          hasOriginalFile: prepared.hasOriginalFile,
+                          originalWidth: prepared.originalWidth,
+                          originalHeight: prepared.originalHeight,
+                          originalSizeBytes: prepared.originalSizeBytes,
+                          originalMimeType: prepared.originalMimeType,
+                        });
                         soundFX.playSuccess();
                       } catch (err) {
-                        alert('Could not process photo');
+                        console.warn('Could not process photo:', err);
                       }
                     }}
                   />
@@ -3995,8 +4902,93 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
               </div>
 
+              {(() => {
+                const editPhotoBlurMode = getAdminPhotoBlurMode(editingPhoto, bannerConfig);
+                const editCoinPrice = getMediaCoinPrice(editingPhoto, bannerConfig);
+                return (
+                  <div className="p-3 rounded-xl bg-[#0b0e18] border border-[#252a3d] space-y-2.5">
+                    <span className="text-xs font-bold text-white block">ব্লার ও লক অপশন (Blur Control)</span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          setEditingPhoto({ ...editingPhoto, blurMode: 'none', isLocked: false });
+                        }}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all ${
+                          editPhotoBlurMode === 'none'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        ক্লিয়ার
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          setEditingPhoto({ ...editingPhoto, blurMode: 'blur', isLocked: false });
+                        }}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all ${
+                          editPhotoBlurMode === 'blur'
+                            ? 'bg-[#ff35bb]/25 text-[#ff9ce0] border-[#ff35bb]/60'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        শুধু ব্লার
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          setEditingPhoto({
+                            ...editingPhoto,
+                            blurMode: 'coin',
+                            isLocked: true,
+                            coinPrice: editCoinPrice,
+                          });
+                        }}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all ${
+                          editPhotoBlurMode === 'coin'
+                            ? 'bg-amber-500/25 text-amber-300 border-amber-400/60'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        কয়েন লক
+                      </button>
+                    </div>
+
+                    {editPhotoBlurMode === 'coin' && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] text-amber-300 font-semibold">আনলক কয়েন (Coins):</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={editingPhoto.coinPrice ?? editCoinPrice}
+                          onChange={(e) =>
+                            setEditingPhoto({
+                              ...editingPhoto,
+                              blurMode: 'coin',
+                              isLocked: true,
+                              coinPrice: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-24 bg-[#151a2d] border border-amber-500/40 rounded-lg px-2.5 py-1 text-xs font-bold text-amber-300 text-right"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <button
                 type="submit"
+                onClick={() => {
+                  const mode = getAdminPhotoBlurMode(editingPhoto, bannerConfig);
+                  if (mode !== 'none') {
+                    revokeMediaUnlock(editingPhoto.id);
+                  }
+                }}
                 className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold mt-2"
               >
                 Save Changes to Slot
@@ -4158,8 +5150,93 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
               </div>
 
+              {(() => {
+                const editVideoBlurMode = getAdminVideoBlurMode(editingVideo, bannerConfig);
+                const editCoinPrice = getMediaCoinPrice(editingVideo, bannerConfig);
+                return (
+                  <div className="p-3 rounded-xl bg-[#0b0e18] border border-[#252a3d] space-y-2.5">
+                    <span className="text-xs font-bold text-white block">ব্লার ও লক অপশন (Blur Control)</span>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          setEditingVideo({ ...editingVideo, blurMode: 'none', isLocked: false });
+                        }}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all ${
+                          editVideoBlurMode === 'none'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        ক্লিয়ার
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          setEditingVideo({ ...editingVideo, blurMode: 'blur', isLocked: false });
+                        }}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all ${
+                          editVideoBlurMode === 'blur'
+                            ? 'bg-[#ff35bb]/25 text-[#ff9ce0] border-[#ff35bb]/60'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        শুধু ব্লার
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          setEditingVideo({
+                            ...editingVideo,
+                            blurMode: 'coin',
+                            isLocked: true,
+                            coinPrice: editCoinPrice,
+                          });
+                        }}
+                        className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all ${
+                          editVideoBlurMode === 'coin'
+                            ? 'bg-amber-500/25 text-amber-300 border-amber-400/60'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        কয়েন লক
+                      </button>
+                    </div>
+
+                    {editVideoBlurMode === 'coin' && (
+                      <div className="flex items-center justify-between gap-2 pt-1">
+                        <span className="text-[11px] text-amber-300 font-semibold">আনলক কয়েন (Coins):</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={editingVideo.coinPrice ?? editCoinPrice}
+                          onChange={(e) =>
+                            setEditingVideo({
+                              ...editingVideo,
+                              blurMode: 'coin',
+                              isLocked: true,
+                              coinPrice: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-24 bg-[#151a2d] border border-amber-500/40 rounded-lg px-2.5 py-1 text-xs font-bold text-amber-300 text-right"
+                        />
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <button
                 type="submit"
+                onClick={() => {
+                  const mode = getAdminVideoBlurMode(editingVideo, bannerConfig);
+                  if (mode !== 'none') {
+                    revokeMediaUnlock(editingVideo.id);
+                  }
+                }}
                 className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#8b4dff] to-[#00d2ff] text-white text-xs font-bold mt-2"
               >
                 Save Video Slot

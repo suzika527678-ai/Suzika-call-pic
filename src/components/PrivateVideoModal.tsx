@@ -1,9 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { X, Lock, Coins, Clock, Unlock, Sparkles, Loader2, ShieldAlert, Play } from 'lucide-react';
+import { X, Lock, Coins, Clock, Unlock, Sparkles, Loader2, ShieldAlert, Play, Volume2, VolumeX } from 'lucide-react';
 import { PrivateVideoItem } from '../types';
 import { soundFX } from '../utils/audio';
-import { parseYouTubeUrl, getLocalVideoBlob, saveLocalVideoBlob } from '../utils/videoStorage';
-import { extractStreamVideoId, fetchVideoBlobFromFirestoreChunks } from '../utils/cloudMediaStore';
+import { parseYouTubeUrl, getLocalVideoBlob } from '../utils/videoStorage';
+import {
+  extractStreamVideoId,
+  fetchVideoBlobFromFirestoreChunks,
+  getCachedMemoryVideoUrl,
+  setCachedMemoryVideoBlob,
+  isStreamingVideoReady,
+  isStreamingVideoReadySync,
+} from '../utils/cloudMediaStore';
 
 const USED_PREVIEW_STORAGE_KEY = 'suzika_private_2s_used_v1';
 const FREE_PREVIEW_SECONDS = 2;
@@ -58,8 +65,31 @@ export const PrivateVideoModal: React.FC<PrivateVideoModalProps> = ({
   const [remainingSeconds, setRemainingSeconds] = useState<number>(FREE_PREVIEW_SECONDS);
   const [unlockError, setUnlockError] = useState('');
   const [isUnlocking, setIsUnlocking] = useState(false);
+  const [isAutoMuted, setIsAutoMuted] = useState(false);
+  const [needsTapToPlay, setNeedsTapToPlay] = useState(false);
 
   const hasFullAccess = isUnlocked || isAdmin;
+
+  const attemptOneClickPlay = (el: HTMLVideoElement | null) => {
+    if (!el) return;
+    el.playsInline = true;
+    const p = el.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        setNeedsTapToPlay(false);
+      }).catch(() => {
+        // Mobile Chrome / WebView blocks unmuted autoplay -> immediately mute & play in 1 click
+        el.muted = true;
+        setIsAutoMuted(true);
+        const mutedPlay = el.play();
+        if (mutedPlay && typeof mutedPlay.then === 'function') {
+          mutedPlay
+            .then(() => setNeedsTapToPlay(false))
+            .catch(() => setNeedsTapToPlay(true));
+        }
+      });
+    }
+  };
 
   const clearTimers = () => {
     if (previewTimerRef.current) {
@@ -106,67 +136,111 @@ export const PrivateVideoModal: React.FC<PrivateVideoModalProps> = ({
   useEffect(() => {
     clearTimers();
     setUnlockError('');
-    setResolvedUrl('');
-    setIsYouTube(false);
+    setIsAutoMuted(false);
+    setNeedsTapToPlay(false);
     setPreviewStarted(false);
     setRemainingSeconds(FREE_PREVIEW_SECONDS);
 
-    if (!video) return;
+    if (!video) {
+      setResolvedUrl('');
+      setIsYouTube(false);
+      return;
+    }
 
+    let isLockedOnOpen = false;
     if (hasFullAccess) {
       setPreviewLocked(false);
     } else {
-      const alreadyUsed = loadUsedPreviewIds().includes(video.id);
-      setPreviewLocked(alreadyUsed);
+      isLockedOnOpen = loadUsedPreviewIds().includes(video.id);
+      setPreviewLocked(isLockedOnOpen);
+    }
+
+    if (isLockedOnOpen) {
+      setResolvedUrl('');
+      setIsYouTube(false);
+      setIsLoadingSource(false);
+      return () => {
+        clearTimers();
+      };
+    }
+
+    const rawUrl = (video.videoUrl || '').trim();
+    const yt = parseYouTubeUrl(rawUrl);
+    if (yt.isYouTube && yt.embedUrl) {
+      setIsYouTube(true);
+      setResolvedUrl(`${yt.embedUrl}${yt.embedUrl.includes('?') ? '&' : '?'}autoplay=1&playsinline=1`);
+      setIsLoadingSource(false);
+      return () => {
+        clearTimers();
+      };
+    }
+
+    setIsYouTube(false);
+
+    // Synchronous fast-path: mount <video> on the very first frame to preserve 1-click user activation
+    const memUrl = getCachedMemoryVideoUrl(video.id);
+    if (memUrl) {
+      setResolvedUrl(memUrl);
+      setIsLoadingSource(false);
+      return () => {
+        clearTimers();
+      };
+    }
+
+    const streamId = extractStreamVideoId(rawUrl);
+    const syncStreamMode = isStreamingVideoReadySync();
+    if ((streamId || video.isCloudChunked) && syncStreamMode !== 'none') {
+      const targetStreamUrl = streamId ? rawUrl : `/api/video-stream/${video.id}.mp4`;
+      setResolvedUrl(targetStreamUrl);
+      setIsLoadingSource(false);
+      return () => {
+        clearTimers();
+      };
+    }
+
+    if (rawUrl && (rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('data:'))) {
+      setResolvedUrl(rawUrl);
+      setIsLoadingSource(false);
+      return () => {
+        clearTimers();
+      };
     }
 
     let cancelled = false;
+    setResolvedUrl('');
 
     const loadVideoSource = async () => {
       setIsLoadingSource(true);
-      const rawUrl = (video.videoUrl || '').trim();
 
-      const yt = parseYouTubeUrl(rawUrl);
-      if (yt.isYouTube && yt.embedUrl) {
-        if (!cancelled) {
-          setIsYouTube(true);
-          setResolvedUrl(`${yt.embedUrl}${yt.embedUrl.includes('?') ? '&' : '?'}autoplay=1`);
-          setIsLoadingSource(false);
-        }
-        return;
-      }
-
-      const streamId = extractStreamVideoId(rawUrl);
       if (streamId || video.isCloudChunked) {
-        const targetStreamUrl = streamId ? rawUrl : `/api/video-stream/${video.id}.mp4`;
-        try {
-          const headRes = await fetch(targetStreamUrl, { method: 'HEAD' });
-          const contentType = (headRes.headers.get('content-type') || '').toLowerCase();
-          if (headRes.ok && !contentType.includes('text/html')) {
-            if (!cancelled) {
-              setResolvedUrl(targetStreamUrl);
-              setIsLoadingSource(false);
-            }
-            return;
-          }
-        } catch {}
+        const [localBlob, streamMode] = await Promise.all([
+          getLocalVideoBlob(video.id).catch(() => null),
+          isStreamingVideoReady(),
+        ]);
 
-        try {
-          const localBlob = await getLocalVideoBlob(video.id);
-          if (localBlob && localBlob.size > 0) {
-            if (!cancelled) {
-              setResolvedUrl(URL.createObjectURL(localBlob));
-              setIsLoadingSource(false);
-            }
-            return;
+        if (localBlob && localBlob.size > 0) {
+          const cachedUrl = setCachedMemoryVideoBlob(video.id, localBlob);
+          if (!cancelled) {
+            setResolvedUrl(cachedUrl);
+            setIsLoadingSource(false);
           }
-        } catch {}
+          return;
+        }
+
+        const targetStreamUrl = streamId ? rawUrl : `/api/video-stream/${video.id}.mp4`;
+        if (streamMode !== 'none') {
+          if (!cancelled) {
+            setResolvedUrl(targetStreamUrl);
+            setIsLoadingSource(false);
+          }
+          return;
+        }
 
         const cloudBlob = await fetchVideoBlobFromFirestoreChunks(streamId || video.id);
         if (cloudBlob && cloudBlob.size > 0) {
-          saveLocalVideoBlob(video.id, cloudBlob).catch(() => {});
+          const cachedUrl = setCachedMemoryVideoBlob(video.id, cloudBlob);
           if (!cancelled) {
-            setResolvedUrl(URL.createObjectURL(cloudBlob));
+            setResolvedUrl(cachedUrl);
             setIsLoadingSource(false);
           }
           return;
@@ -285,25 +359,87 @@ export const PrivateVideoModal: React.FC<PrivateVideoModalProps> = ({
                 className="w-full h-full border-0"
               />
             ) : (
-              <video
-                ref={videoRef}
-                src={resolvedUrl}
-                autoPlay
-                playsInline
-                controls={hasFullAccess}
-                controlsList="nodownload"
-                onPlaying={() => {
-                  if (!hasFullAccess) {
-                    startTwoSecondTimer(video.id);
-                  }
-                }}
-                onTimeUpdate={(e) => {
-                  if (!hasFullAccess && e.currentTarget.currentTime >= FREE_PREVIEW_SECONDS) {
-                    triggerAutoRelock(video.id);
-                  }
-                }}
-                className="w-full h-full object-cover bg-black"
-              />
+              <div className="relative w-full h-full">
+                <video
+                  ref={(el) => {
+                    videoRef.current = el;
+                  }}
+                  key={resolvedUrl}
+                  src={resolvedUrl}
+                  poster={video.thumbnailUrl}
+                  autoPlay
+                  playsInline
+                  preload="auto"
+                  controls={hasFullAccess}
+                  controlsList="nodownload"
+                  onLoadedMetadata={(e) => attemptOneClickPlay(e.currentTarget)}
+                  onCanPlay={(e) => attemptOneClickPlay(e.currentTarget)}
+                  onError={async () => {
+                    if (resolvedUrl.startsWith('blob:')) return;
+                    const targetId = extractStreamVideoId(resolvedUrl) || video.id;
+                    const cloudBlob = await fetchVideoBlobFromFirestoreChunks(targetId);
+                    if (cloudBlob && cloudBlob.size > 0) {
+                      const cachedUrl = setCachedMemoryVideoBlob(video.id, cloudBlob);
+                      setResolvedUrl(cachedUrl);
+                    }
+                  }}
+                  onPlaying={() => {
+                    setNeedsTapToPlay(false);
+                    if (!hasFullAccess) {
+                      startTwoSecondTimer(video.id);
+                    }
+                  }}
+                  onTimeUpdate={(e) => {
+                    if (!hasFullAccess && e.currentTarget.currentTime >= FREE_PREVIEW_SECONDS) {
+                      triggerAutoRelock(video.id);
+                    }
+                  }}
+                  className="w-full h-full object-cover bg-black"
+                />
+
+                {/* Unmute Pill if browser forced muted autoplay */}
+                {isAutoMuted && !needsTapToPlay && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const el = videoRef.current;
+                      if (el) {
+                        el.muted = !el.muted;
+                        setIsAutoMuted(el.muted);
+                      }
+                    }}
+                    className="absolute top-3 right-3 z-20 px-3 py-1.5 rounded-full bg-black/80 hover:bg-black text-white border border-white/25 text-[11px] font-bold flex items-center gap-1.5 shadow-lg backdrop-blur-md cursor-pointer"
+                  >
+                    <VolumeX className="w-3.5 h-3.5 text-amber-300" />
+                    <span>সাউন্ড অন করুন</span>
+                  </button>
+                )}
+
+                {/* Emergency Tap-to-Play fallback ONLY if browser blocked even muted autoplay */}
+                {needsTapToPlay && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const el = videoRef.current;
+                      if (el) {
+                        el.muted = false;
+                        setIsAutoMuted(false);
+                        el.play().then(() => setNeedsTapToPlay(false)).catch(() => {
+                          el.muted = true;
+                          setIsAutoMuted(true);
+                          el.play().then(() => setNeedsTapToPlay(false)).catch(() => {});
+                        });
+                      }
+                    }}
+                    className="absolute inset-0 z-20 flex items-center justify-center bg-black/45 cursor-pointer"
+                  >
+                    <span className="w-16 h-16 rounded-full bg-gradient-to-tr from-[#ff2e63] to-[#ff7b00] text-white flex items-center justify-center shadow-2xl">
+                      <Play className="w-7 h-7 fill-white ml-1" />
+                    </span>
+                  </button>
+                )}
+              </div>
             )
           ) : (
             <>

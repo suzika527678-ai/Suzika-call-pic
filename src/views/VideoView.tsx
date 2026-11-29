@@ -1,17 +1,17 @@
-import React, { useState, useRef } from 'react';
-import { Play, Plus, Film, Heart, Eye, Download, Trash2, Smartphone, Lock, Award, Upload } from 'lucide-react';
-import { VideoItem, CategoryType, AppBannerConfig } from '../types';
+import React, { useState, useRef, useMemo } from 'react';
+import { Play, Plus, Film, Heart, Eye, EyeOff, Download, Trash2, Smartphone, Lock, Award, Upload, Coins } from 'lucide-react';
+import { VideoItem, CategoryType, AppBannerConfig, UserProfile } from '../types';
 import { soundFX } from '../utils/audio';
 import { AdBanner } from '../components/AdBanner';
 import { BannerAd300x250 } from '../components/BannerAd300x250';
 import { BannerAd320x50 } from '../components/BannerAd320x50';
 import { triggerMediaDownload } from '../utils/downloadHelper';
 import { formatLikes } from '../utils/formatters';
-import { isVideoLocked } from '../utils/unlockStore';
+import { isVideoLocked, isVideoCardBlurred, isCoinLockedVideo, getMediaCoinPrice } from '../utils/unlockStore';
 import { getLocalVideoBlob } from '../utils/videoStorage';
 import { getVideoThumbnailFallbackUrl, handleImageFallback } from '../utils/mediaFallback';
 import { isAuthenticUserVideo } from '../utils/persistentMediaStore';
-import { sortMediaNewestFirst, fetchVideoBlobFromFirestoreChunks, extractStreamVideoId } from '../utils/cloudMediaStore';
+import { sortMediaNewestFirst, fetchVideoBlobFromFirestoreChunks, extractStreamVideoId, prefetchVideoSource } from '../utils/cloudMediaStore';
 
 interface VideoViewProps {
   videos: VideoItem[];
@@ -20,7 +20,10 @@ interface VideoViewProps {
   searchQuery: string;
   showUpload?: boolean;
   bannerConfig?: AppBannerConfig;
+  userProfile?: UserProfile;
   isAdmin?: boolean;
+  isUserAuthenticated?: boolean;
+  onRequireLogin?: (reasonBn: string, onAfterLogin?: () => void) => boolean;
   onDeleteVideo?: (videoId: string) => void;
   onRequestUnlockVideo?: (video: VideoItem) => void;
   onRequestDownloadVideo?: (video: VideoItem, onEarnedReward: () => void) => void;
@@ -42,7 +45,10 @@ export const VideoView: React.FC<VideoViewProps> = ({
   searchQuery,
   showUpload = false,
   bannerConfig,
+  userProfile,
   isAdmin = false,
+  isUserAuthenticated = false,
+  onRequireLogin,
   onDeleteVideo,
   onRequestUnlockVideo,
   onRequestDownloadVideo,
@@ -83,23 +89,44 @@ export const VideoView: React.FC<VideoViewProps> = ({
     if (privateFileInputRef.current) privateFileInputRef.current.value = '';
   };
 
-  const filtered = videos.filter((video) => {
-    if (!video || !isAuthenticUserVideo(video)) return false;
-    if (selectedCategory !== 'All' && video.category !== selectedCategory) {
-      return false;
-    }
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim();
-      const matchTitle = (video.title || '').toLowerCase().includes(q);
-      const matchTag = Array.isArray(video.tags) && video.tags.some((t) => (t || '').toLowerCase().includes(q));
-      const matchAuthor = (video.author || '').toLowerCase().includes(q);
-      if (!matchTitle && !matchTag && !matchAuthor) return false;
-    }
-    return true;
-  });
+  const filtered = useMemo(
+    () =>
+      videos.filter((video) => {
+        if (!video || !isAuthenticUserVideo(video)) return false;
+        if (selectedCategory !== 'All' && video.category !== selectedCategory) {
+          return false;
+        }
+        if (searchQuery.trim()) {
+          const q = searchQuery.toLowerCase().trim();
+          const matchTitle = (video.title || '').toLowerCase().includes(q);
+          const matchTag = Array.isArray(video.tags) && video.tags.some((t) => (t || '').toLowerCase().includes(q));
+          const matchAuthor = (video.author || '').toLowerCase().includes(q);
+          if (!matchTitle && !matchTag && !matchAuthor) return false;
+        }
+        return true;
+      }),
+    [videos, selectedCategory, searchQuery]
+  );
 
   // Sort newest uploaded videos first so newly added slots appear at the top
-  const sortedVideos = [...filtered].sort(sortMediaNewestFirst);
+  const sortedVideos = useMemo(() => [...filtered].sort(sortMediaNewestFirst), [filtered]);
+
+  // Pre-warm VideoPlayerModal chunk + start/end metadata chunks of top 2 unlocked videos when progressive streaming is ready
+  React.useEffect(() => {
+    import('../components/VideoPlayerModal').catch(() => {});
+    if (sortedVideos.length === 0) return;
+    const timer = window.setTimeout(() => {
+      let warmed = 0;
+      for (const vid of sortedVideos) {
+        if (warmed >= 2) break;
+        if (!isVideoLocked(vid, bannerConfig, userProfile)) {
+          prefetchVideoSource(vid, { lightweightOnly: true });
+          warmed++;
+        }
+      }
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [sortedVideos, bannerConfig, userProfile]);
 
   return (
     <div className="space-y-4 pb-24 animate-in fade-in duration-300">
@@ -185,14 +212,21 @@ export const VideoView: React.FC<VideoViewProps> = ({
       {/* Video Grid: 2 videos per line */}
       <div className="grid grid-cols-2 gap-2 sm:gap-4 w-full max-w-2xl mx-auto">
         {sortedVideos.slice(0, visibleCount).map((video, index) => {
-          const isLocked = isVideoLocked(video, bannerConfig);
+          const isCoinLocked = isCoinLockedVideo(video, userProfile);
+          const isAdLocked = !isCoinLocked && isVideoLocked(video, bannerConfig, userProfile);
+          const isBlurred = isVideoCardBlurred(video, bannerConfig, userProfile);
+          const isBlurOnly = isBlurred && !isCoinLocked && !isAdLocked;
+          const isLocked = isCoinLocked || isAdLocked;
+          const coinPrice = getMediaCoinPrice(video, bannerConfig);
 
           return (
             <React.Fragment key={video.id ? `video-${video.id}` : `video-slot-${video.slotNumber}-${index}`}>
               <div
+                onMouseEnter={() => { if (!isLocked) prefetchVideoSource(video); }}
+                onPointerDown={() => { if (!isLocked) prefetchVideoSource(video); }}
                 onClick={() => {
                   soundFX.playPop();
-                  if (isLocked) {
+                  if (isAdLocked) {
                     if (onRequestUnlockVideo) onRequestUnlockVideo(video);
                   } else {
                     onSelectVideo(video);
@@ -201,6 +235,8 @@ export const VideoView: React.FC<VideoViewProps> = ({
                 className={`group relative rounded-xl sm:rounded-2xl overflow-hidden bg-[#151a2d] border cursor-pointer transition-all flex flex-col shadow-md ${
                   isLocked
                     ? 'border-amber-500/40 hover:border-amber-500/70 shadow-amber-500/10'
+                    : isBlurOnly
+                    ? 'border-[#ff35bb]/40 hover:border-[#ff35bb]/70'
                     : 'border-[#252a3d] hover:border-[#8b4dff]/60'
                 }`}
               >
@@ -215,25 +251,45 @@ export const VideoView: React.FC<VideoViewProps> = ({
                       src={video.thumbnailUrl}
                       alt={video.title || 'Video'}
                       referrerPolicy="no-referrer"
-                      loading="lazy"
+                      loading={index < 6 ? 'eager' : 'lazy'}
+                      fetchPriority={index < 4 ? 'high' : 'auto'}
                       decoding="async"
                       onError={(e) => handleImageFallback(e, getVideoThumbnailFallbackUrl(video.slotNumber))}
                       className={`w-full h-full object-cover transition-transform duration-300 ${
-                        isLocked ? 'blur-md scale-110 opacity-55' : 'group-hover:scale-105 opacity-90'
+                        isBlurred ? 'blur-md scale-110 opacity-55' : 'group-hover:scale-105 opacity-90'
                       }`}
                     />
                   ) : null}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20" />
 
-                  {/* Play Icon or Locked Overlay */}
-                  {!isLocked ? (
+                  {/* Play Icon / Coin Lock Blur / Blur Only / Ad Lock Overlay */}
+                  {isCoinLocked ? (
+                    <div className="absolute inset-0 bg-black/60 backdrop-blur-md flex flex-col items-center justify-center p-2 text-center z-20 space-y-1.5">
+                      <div className="w-8 h-8 rounded-xl bg-amber-500/25 border border-amber-500/50 text-amber-300 flex items-center justify-center shadow-lg shadow-amber-500/20">
+                        <Coins className="w-4 h-4 text-amber-300" />
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] text-white text-[9px] font-extrabold shadow-md flex items-center gap-1 border border-white/20">
+                        <Lock className="w-3 h-3" />
+                        <span>{coinPrice} Coins আনলক</span>
+                      </span>
+                    </div>
+                  ) : isBlurOnly ? (
+                    <div className="absolute inset-0 bg-black/35 backdrop-blur-sm flex flex-col items-center justify-center p-2 text-center z-20 space-y-1">
+                      <div className="w-9 h-9 rounded-full bg-black/75 border border-[#ff35bb]/50 text-[#ff9ce0] flex items-center justify-center shadow-lg group-hover:scale-110 transition-transform">
+                        <Play className="w-3.5 h-3.5 fill-white ml-0.5 text-white" />
+                      </div>
+                      <span className="px-2 py-0.5 rounded-full bg-black/80 border border-[#ff35bb]/40 text-[#ff9ce0] text-[9px] font-bold">
+                        শুধু ব্লার
+                      </span>
+                    </div>
+                  ) : !isLocked ? (
                     <div className="absolute inset-0 flex items-center justify-center">
-                      <div className="w-9 h-9 rounded-full bg-black/60 group-hover:bg-[#ff35bb] text-white flex items-center justify-center backdrop-blur-md transition-all group-hover:scale-110 shadow-lg">
+                      <div className="w-9 h-9 rounded-full bg-black/75 group-hover:bg-[#ff35bb] text-white flex items-center justify-center transition-all group-hover:scale-110 shadow-lg">
                         <Play className="w-3.5 h-3.5 fill-white ml-0.5" />
                       </div>
                     </div>
                   ) : (
-                    <div className="absolute inset-0 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center p-2 text-center z-20 space-y-1.5">
+                    <div className="absolute inset-0 bg-black/60 backdrop-blur-md flex flex-col items-center justify-center p-2 text-center z-20 space-y-1.5">
                       <div className="w-8 h-8 rounded-xl bg-amber-500/25 border border-amber-500/50 text-amber-300 flex items-center justify-center shadow-lg shadow-amber-500/20">
                         <Lock className="w-4 h-4 text-amber-400" />
                       </div>
@@ -253,7 +309,7 @@ export const VideoView: React.FC<VideoViewProps> = ({
                   )}
 
                   {/* Top slot pill */}
-                  <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded-md bg-black/70 backdrop-blur-md text-[9px] font-mono-numbers text-white/90">
+                  <div className="absolute top-2 left-2 px-1.5 py-0.5 rounded-md bg-black/75 text-[9px] font-mono-numbers text-white/90">
                     Slot #{String(video.slotNumber).padStart(2, '0')}/500
                   </div>
 
@@ -262,6 +318,16 @@ export const VideoView: React.FC<VideoViewProps> = ({
                   type="button"
                   onClick={async (e) => {
                     e.stopPropagation();
+                    if (isCoinLocked) {
+                      soundFX.playPop();
+                      onSelectVideo(video);
+                      return;
+                    }
+                    if (isAdLocked) {
+                      soundFX.playPop();
+                      if (onRequestUnlockVideo) onRequestUnlockVideo(video);
+                      return;
+                    }
                     const runDownload = async () => {
                       soundFX.playSuccess();
                       const filename = `SUZIKA_${(video.title || 'Video').replace(/\s+/g, '_')}_Slot${video.slotNumber}.mp4`;
@@ -285,16 +351,19 @@ export const VideoView: React.FC<VideoViewProps> = ({
                         await triggerMediaDownload(targetUrl, filename);
                       }
                     };
-                    if (bannerConfig?.enableAds !== false && bannerConfig?.requireAdForDownloads !== false && onRequestDownloadVideo) {
-                      soundFX.playPop();
-                      onRequestDownloadVideo(video, () => {
-                        runDownload();
-                      });
-                    } else {
-                      await runDownload();
-                    }
+                    const proceedDownload = async () => {
+                      if (bannerConfig?.enableAds !== false && bannerConfig?.requireAdForDownloads !== false && onRequestDownloadVideo) {
+                        soundFX.playPop();
+                        onRequestDownloadVideo(video, () => {
+                          runDownload();
+                        });
+                      } else {
+                        await runDownload();
+                      }
+                    };
+                    await proceedDownload();
                   }}
-                  className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/70 hover:bg-emerald-600 text-emerald-400 hover:text-white flex items-center justify-center backdrop-blur-md transition-all shadow-md z-10"
+                  className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/75 hover:bg-emerald-600 text-emerald-400 hover:text-white flex items-center justify-center transition-all shadow-md z-10"
                   title="ভিডিও ডাউনলোড করুন (Download Video)"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -309,7 +378,7 @@ export const VideoView: React.FC<VideoViewProps> = ({
                       soundFX.playPop();
                       onDeleteVideo(video.id);
                     }}
-                    className="absolute bottom-2 left-2 w-7 h-7 rounded-lg bg-red-900/70 hover:bg-red-600 text-red-300 hover:text-white flex items-center justify-center backdrop-blur-md transition-all shadow-md z-10 active:scale-95"
+                    className="absolute bottom-2 left-2 w-7 h-7 rounded-lg bg-red-900/80 hover:bg-red-600 text-red-300 hover:text-white flex items-center justify-center transition-all shadow-md z-10 active:scale-95"
                     title="সরাসরি ভিডিও ডিলিট করুন (Delete Video)"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -317,7 +386,7 @@ export const VideoView: React.FC<VideoViewProps> = ({
                 )}
 
                 {/* Duration badge */}
-                <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-md bg-black/80 backdrop-blur-md text-[9px] font-mono-numbers text-white font-semibold">
+                <div className="absolute bottom-2 right-2 px-1.5 py-0.5 rounded-md bg-black/80 text-[9px] font-mono-numbers text-white font-semibold">
                   ▶ {video.duration}
                 </div>
               </div>

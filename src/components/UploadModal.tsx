@@ -24,7 +24,7 @@ import {
 import { CategoryType, PhotoItem, VideoItem, UserProfile, PrivateGalleryName, PrivateVideoItem } from '../types';
 import { PRIVATE_GALLERIES } from '../data/initialData';
 import { soundFX } from '../utils/audio';
-import { compressImageFile } from '../utils/imageCompressor';
+import { compressImageFile, preparePhotoForUpload, PreparedPhotoUpload } from '../utils/imageCompressor';
 import { extractVideoMeta, parseYouTubeUrl, saveLocalVideoBlob } from '../utils/videoStorage';
 import { generateInitialLikes } from '../utils/formatters';
 import { uploadMediaToServer, MAX_INLINE_VIDEO_BYTES, blobToDataUrl } from '../utils/mediaUploader';
@@ -53,6 +53,7 @@ interface UploadModalProps {
   defaultPrivateCoinPrice?: number;
   userProfile: UserProfile;
   onNavigateTab?: (tab: any) => void;
+  stayInAdmin?: boolean;
 }
 
 const CATEGORIES: CategoryType[] = [
@@ -102,6 +103,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   defaultPrivateCoinPrice = 50,
   userProfile,
   onNavigateTab,
+  stayInAdmin = false,
 }) => {
   const basePhotoSlot = Math.max(nextPhotoSlotNumber || 0, currentPhotoCount + 1);
   const baseVideoSlot = Math.max(nextVideoSlotNumber || 0, currentVideoCount + 1);
@@ -722,7 +724,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         } else {
           setBatchQueue([]);
           setBatchProgress(null);
-          if (onNavigateTab) {
+          if (onNavigateTab && !stayInAdmin) {
             onNavigateTab('private');
           } else {
             onClose();
@@ -780,14 +782,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           const assignedSlot = itemSlots[i];
 
           if (item.type === 'photo') {
+            const photoId = item.id.startsWith('photo-') ? item.id : `photo-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 6)}`;
+            let preparedMeta: PreparedPhotoUpload | null = null;
             let photoSource = item.thumbnailUrl;
             if (item.file) {
               try {
-                photoSource = await compressImageFile(item.file);
-              } catch (compErr) {
-                console.warn('Primary compression fallback, trying tighter resize:', compErr);
+                preparedMeta = await preparePhotoForUpload(photoId, item.file);
+                photoSource = preparedMeta.imageUrl;
+              } catch {
                 try {
-                  photoSource = await compressImageFile(item.file, 640, 0.58);
+                  photoSource = await compressImageFile(item.file, 960, 0.72);
                 } catch {
                   photoSource = await new Promise<string>((res, rej) => {
                     const r = new FileReader();
@@ -802,7 +806,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               const photoCategory = item.category || batchGlobalCategory || 'Style';
               const isPhotoLockedCategory = photoCategory === 'Sexy' || photoCategory === 'Hot' || photoCategory === 'Call';
               const photo: PhotoItem = {
-                id: item.id.startsWith('photo-') ? item.id : `photo-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 6)}`,
+                id: photoId,
                 slotNumber: assignedSlot,
                 title: item.title.trim() || `Photo Slot #${assignedSlot}`,
                 category: photoCategory,
@@ -814,7 +818,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 isLiked: false,
                 isLocked: isPhotoLockedCategory,
                 tags: item.tags ? item.tags.split(',').map((t) => t.trim()).filter(Boolean) : ['Suzika', 'Style'],
-                resolution: 'FullHD · 1080p',
+                resolution: preparedMeta?.originalWidth && preparedMeta?.originalHeight
+                  ? `${preparedMeta.originalWidth}×${preparedMeta.originalHeight} HD`
+                  : 'FullHD · 1080p',
+                ...(preparedMeta?.hasOriginalFile ? { hasOriginalFile: true } : {}),
+                ...(preparedMeta?.originalWidth ? { originalWidth: preparedMeta.originalWidth } : {}),
+                ...(preparedMeta?.originalHeight ? { originalHeight: preparedMeta.originalHeight } : {}),
+                ...(preparedMeta?.originalSizeBytes ? { originalSizeBytes: preparedMeta.originalSizeBytes } : {}),
+                ...(preparedMeta?.originalMimeType ? { originalMimeType: preparedMeta.originalMimeType } : {}),
                 createdAt: 'Just now',
                 createdAtMs: baseCreatedAtMs + i,
                 comments: [],
@@ -947,7 +958,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       soundFX.playSuccess();
       setBatchQueue([]);
       setBatchProgress(null);
-      if (onNavigateTab) {
+      if (onNavigateTab && !stayInAdmin) {
         onNavigateTab('gallery');
       } else {
         onClose();
@@ -995,17 +1006,26 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
     try {
       if (mediaType === 'photo') {
+        const photoId = `photo-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`;
+        let preparedMeta: PreparedPhotoUpload | null = null;
         let photoSource = previewData || urlInput.trim();
-        if (selectedPhotoFile && (!photoSource || !photoSource.startsWith('data:image/'))) {
+        if (selectedPhotoFile) {
           try {
-            photoSource = await compressImageFile(selectedPhotoFile);
+            preparedMeta = await preparePhotoForUpload(
+              photoId,
+              selectedPhotoFile,
+              photoSource.startsWith('data:image/') ? photoSource : undefined
+            );
+            photoSource = preparedMeta.imageUrl;
           } catch {
-            try {
-              photoSource = await compressImageFile(selectedPhotoFile, 640, 0.58);
-            } catch {
-              const serverUrl = await uploadMediaToServer(selectedPhotoFile, 'photo');
-              if (serverUrl) {
-                photoSource = serverUrl;
+            if (!photoSource || !photoSource.startsWith('data:image/')) {
+              try {
+                photoSource = await compressImageFile(selectedPhotoFile, 960, 0.72);
+              } catch {
+                const serverUrl = await uploadMediaToServer(selectedPhotoFile, 'photo');
+                if (serverUrl) {
+                  photoSource = serverUrl;
+                }
               }
             }
           }
@@ -1015,7 +1035,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         const isLockedCategory = category === 'Sexy' || category === 'Hot' || category === 'Call';
 
         const newPhoto: PhotoItem = {
-          id: `photo-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
+          id: photoId,
           slotNumber: photoSlotNum,
           title: title.trim(),
           category,
@@ -1027,7 +1047,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           isLiked: false,
           isLocked: isLockedCategory,
           tags: tags.split(',').map((t) => t.trim()).filter(Boolean),
-          resolution: 'FullHD · 1080p',
+          resolution: preparedMeta?.originalWidth && preparedMeta?.originalHeight
+            ? `${preparedMeta.originalWidth}×${preparedMeta.originalHeight} HD`
+            : 'FullHD · 1080p',
+          ...(preparedMeta?.hasOriginalFile ? { hasOriginalFile: true } : {}),
+          ...(preparedMeta?.originalWidth ? { originalWidth: preparedMeta.originalWidth } : {}),
+          ...(preparedMeta?.originalHeight ? { originalHeight: preparedMeta.originalHeight } : {}),
+          ...(preparedMeta?.originalSizeBytes ? { originalSizeBytes: preparedMeta.originalSizeBytes } : {}),
+          ...(preparedMeta?.originalMimeType ? { originalMimeType: preparedMeta.originalMimeType } : {}),
           createdAt: 'Just now',
           createdAtMs: Date.now(),
           comments: [],
@@ -2226,7 +2253,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                         await onAddVideo(singleVideo, rawFileOrBlob);
                         setBatchQueue((prev) => prev.filter((it) => it.id !== item.id));
                         setPreviewVideoItem(null);
-                        if (onNavigateTab) onNavigateTab('videos');
+                        if (onNavigateTab && !stayInAdmin) onNavigateTab('videos');
                       } catch (err: any) {
                         setErrorMessage(err?.message || 'ভিডিও আপলোড করতে সমস্যা হয়েছে।');
                       } finally {

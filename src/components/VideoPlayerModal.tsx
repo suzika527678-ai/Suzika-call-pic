@@ -23,6 +23,7 @@ import {
   Lock,
   Award,
   CheckCircle2,
+  Coins,
 } from 'lucide-react';
 import { VideoItem, AppBannerConfig, UserProfile } from '../types';
 import { soundFX } from '../utils/audio';
@@ -30,13 +31,17 @@ import { AdBanner } from './AdBanner';
 import { triggerMediaDownload } from '../utils/downloadHelper';
 import { getLocalVideoBlob, saveLocalVideoBlob, parseYouTubeUrl, extractVideoMeta } from '../utils/videoStorage';
 import { formatLikes } from '../utils/formatters';
-import { isVideoLocked } from '../utils/unlockStore';
+import { isVideoLocked, isCoinLockedVideo, getMediaCoinPrice } from '../utils/unlockStore';
 import { copyToClipboard } from '../utils/clipboard';
 import { MAX_INLINE_VIDEO_BYTES, blobToDataUrl } from '../utils/mediaUploader';
 import {
   uploadVideoToFirestoreChunks,
   fetchVideoBlobFromFirestoreChunks,
   extractStreamVideoId,
+  getCachedMemoryVideoUrl,
+  setCachedMemoryVideoBlob,
+  isStreamingVideoReady,
+  isStreamingVideoReadySync,
 } from '../utils/cloudMediaStore';
 
 interface VideoPlayerModalProps {
@@ -49,6 +54,8 @@ interface VideoPlayerModalProps {
   onDeleteVideo?: (videoId: string) => void;
   userProfile?: UserProfile;
   onRequireLogin?: () => void;
+  onUnlockWithCoins?: (video: VideoItem) => Promise<boolean>;
+  onOpenCoinRecharge?: () => void;
   onRequestUnlockVideo?: (video: VideoItem) => void;
   onRequestDownloadVideo?: (video: VideoItem, onEarnedReward: () => void) => void;
   onOpenUpload?: (defaultType?: 'photo' | 'video') => void;
@@ -67,6 +74,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   onDeleteVideo,
   userProfile,
   onRequireLogin,
+  onUnlockWithCoins,
+  onOpenCoinRecharge,
   onRequestUnlockVideo,
   onRequestDownloadVideo,
   onOpenUpload,
@@ -75,7 +84,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   nextVideoSlotNumber,
 }) => {
   // Private phone videos are NEVER locked or blurred
-  const isLocked = video ? (video.isPrivatePhoneVideo ? false : isVideoLocked(video, bannerConfig)) : false;
+  const isCoinLocked = video ? isCoinLockedVideo(video, userProfile) : false;
+  const isLocked = video ? (video.isPrivatePhoneVideo ? false : isVideoLocked(video, bannerConfig, userProfile)) : false;
+  const coinCost = getMediaCoinPrice(video, bannerConfig);
+  const userCoins = userProfile?.coins || 0;
+  const [isUnlockingCoins, setIsUnlockingCoins] = useState(false);
   const [copied, setCopied] = useState(false);
   const [videoError, setVideoError] = useState(false);
   const [resolvedVideoUrl, setResolvedVideoUrl] = useState<string>('');
@@ -86,10 +99,45 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [showLinkInput, setShowLinkInput] = useState(false);
   const [isUploadingDirect, setIsUploadingDirect] = useState(false);
   const [uploadSuccessToast, setUploadSuccessToast] = useState<string | null>(null);
+  const [isAutoMuted, setIsAutoMuted] = useState(false);
+  const [needsTapToPlay, setNeedsTapToPlay] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
   const triedIndexedDbRef = useRef<string | null>(null);
   const triedCloudChunksRef = useRef<string | null>(null);
+  const waitingTimerRef = useRef<number | null>(null);
+
+  const attemptOneClickPlay = (el: HTMLVideoElement | null) => {
+    if (!el) return;
+    el.playsInline = true;
+    const p = el.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        setNeedsTapToPlay(false);
+      }).catch(() => {
+        el.muted = true;
+        setIsAutoMuted(true);
+        const mutedPlay = el.play();
+        if (mutedPlay && typeof mutedPlay.then === 'function') {
+          mutedPlay
+            .then(() => setNeedsTapToPlay(false))
+            .catch(() => setNeedsTapToPlay(true));
+        }
+      });
+    }
+  };
+
+  const clearWaitingTimer = () => {
+    if (waitingTimerRef.current !== null) {
+      window.clearTimeout(waitingTimerRef.current);
+      waitingTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => clearWaitingTimer();
+  }, []);
 
   const handleDirectUploadFromPlayer = async () => {
     if (!video) return;
@@ -180,6 +228,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   const handleDownloadVideo = async () => {
     soundFX.playPop();
+    if (isLocked) {
+      if (!isCoinLocked && video && onRequestUnlockVideo) {
+        onRequestUnlockVideo(video);
+      }
+      return;
+    }
     const shouldGateWithAd =
       bannerConfig?.enableAds !== false &&
       bannerConfig?.requireAdForDownloads !== false &&
@@ -243,13 +297,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       .catch(() => {});
   };
 
-  // Resolve video source whenever video changes
+  // Resolve video source whenever video changes (synchronously first to preserve 1-click user gesture!)
   const loadSource = async () => {
     if (!video) return;
-    setIsLoadingVideo(true);
     setVideoError(false);
     setIsLocalDeviceMissing(false);
     setShowLinkInput(false);
+    setIsAutoMuted(false);
+    setNeedsTapToPlay(false);
     triedIndexedDbRef.current = null;
     triedCloudChunksRef.current = null;
 
@@ -273,12 +328,28 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     // 2. Check if YouTube URL (Watch, Shorts, Embed, youtu.be)
     const yt = parseYouTubeUrl(rawUrl);
     if (yt.isYouTube && yt.embedUrl) {
-      setResolvedVideoUrl(yt.embedUrl);
+      setResolvedVideoUrl(`${yt.embedUrl}${yt.embedUrl.includes('?') ? '&' : '?'}autoplay=1&playsinline=1`);
+      setIsLoadingVideo(false);
+      return;
+    }
+
+    // 0. Check In-Memory LRU cache first (0ms instant replay)
+    const memUrl = getCachedMemoryVideoUrl(video.id);
+    if (memUrl) {
+      setResolvedVideoUrl(memUrl);
       setIsLoadingVideo(false);
       return;
     }
 
     const streamVideoId = extractStreamVideoId(rawUrl);
+    const syncStreamMode = isStreamingVideoReadySync();
+    if ((streamVideoId || video.isCloudChunked) && syncStreamMode !== 'none') {
+      const targetStreamUrl = streamVideoId ? rawUrl : `/api/video-stream/${video.id}.mp4`;
+      setResolvedVideoUrl(targetStreamUrl);
+      setIsLoadingVideo(false);
+      return;
+    }
+
     const isServerUploadPath = rawUrl.startsWith('/uploads/');
     const hasPublicRemoteOrServerUrl = Boolean(
       rawUrl &&
@@ -289,7 +360,15 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         rawUrl.startsWith('data:'))
     );
 
-    const checkIndexedDbBlob = async (timeoutMs = 1200): Promise<Blob | null> => {
+    if (rawUrl && (rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('data:'))) {
+      setResolvedVideoUrl(rawUrl);
+      setIsLoadingVideo(false);
+      return;
+    }
+
+    setIsLoadingVideo(true);
+
+    const checkIndexedDbBlob = async (timeoutMs = 500): Promise<Blob | null> => {
       triedIndexedDbRef.current = video.id;
       try {
         const blobPromise = getLocalVideoBlob(video.id);
@@ -304,84 +383,61 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       return null;
     };
 
-    // 3. Permanent Cloud Firestore /api/video-stream/ videos: serve stream directly, or fallback to client reassembly
-    if (streamVideoId || video.isCloudChunked) {
-      const targetStreamUrl = streamVideoId ? rawUrl : `/api/video-stream/${video.id}.mp4`;
-      try {
-        const headRes = await fetch(targetStreamUrl, { method: 'HEAD' });
-        const contentType = (headRes.headers.get('content-type') || '').toLowerCase();
-        if (headRes.ok && !contentType.includes('text/html')) {
+    // 3. Check IndexedDB cache (~5ms) and streaming readiness ('backend' | 'sw') in parallel
+    if (streamVideoId || video.isCloudChunked || video.isLocalIndexedDB || rawUrl === 'local-blob' || rawUrl === 'local-indexeddb' || rawUrl.startsWith('indexeddb:') || rawUrl.startsWith('blob:')) {
+      const [cachedLocal, streamMode] = await Promise.all([
+        checkIndexedDbBlob(120),
+        streamVideoId || video.isCloudChunked ? isStreamingVideoReady() : Promise.resolve<'none'>('none'),
+      ]);
+
+      if (cachedLocal) {
+        const activeUrl = setCachedMemoryVideoBlob(video.id, cachedLocal);
+        setResolvedVideoUrl(activeUrl);
+        setIsLoadingVideo(false);
+        if (!streamVideoId && !video.isCloudChunked) {
+          tryHealVideoInBackground(cachedLocal, rawUrl, video);
+        }
+        return;
+      }
+
+      // 4. Progressive HTTP 206 Range streaming via Express backend or Service Worker (starts in <1s without waiting for all 10MB)
+      if (streamVideoId || video.isCloudChunked) {
+        const targetStreamUrl = streamVideoId ? rawUrl : `/api/video-stream/${video.id}.mp4`;
+        if (streamMode !== 'none') {
           setResolvedVideoUrl(targetStreamUrl);
           setIsLoadingVideo(false);
           return;
         }
-      } catch {}
 
-      // Fallback 1: check local IndexedDB cache
-      const cachedLocal = await checkIndexedDbBlob(900);
-      if (cachedLocal) {
-        setResolvedVideoUrl(URL.createObjectURL(cachedLocal));
+        triedCloudChunksRef.current = video.id;
+        const cloudBlob = await fetchVideoBlobFromFirestoreChunks(streamVideoId || video.id);
+        if (cloudBlob && cloudBlob.size > 0) {
+          const cachedUrl = setCachedMemoryVideoBlob(video.id, cloudBlob);
+          setResolvedVideoUrl(cachedUrl);
+          setIsLoadingVideo(false);
+          return;
+        }
+
+        setResolvedVideoUrl('');
+        setIsLocalDeviceMissing(true);
         setIsLoadingVideo(false);
-        return;
-      }
-
-      // Fallback 2: reassemble directly from Firestore chunks in browser
-      triedCloudChunksRef.current = video.id;
-      const cloudBlob = await fetchVideoBlobFromFirestoreChunks(streamVideoId || video.id);
-      if (cloudBlob && cloudBlob.size > 0) {
-        saveLocalVideoBlob(video.id, cloudBlob).catch(() => {});
-        setResolvedVideoUrl(URL.createObjectURL(cloudBlob));
-        setIsLoadingVideo(false);
-        return;
-      }
-
-      setResolvedVideoUrl('');
-      setIsLocalDeviceMissing(true);
-      setIsLoadingVideo(false);
-      return;
-    }
-
-    // 4. Check IndexedDB if flagged or local-only; fall back cleanly to public server/remote URL if reachable
-    const shouldCheckIndexedDB =
-      video.isLocalIndexedDB ||
-      rawUrl === 'local-blob' ||
-      rawUrl === 'local-indexeddb' ||
-      rawUrl.startsWith('indexeddb:') ||
-      rawUrl.startsWith('blob:');
-
-    if (shouldCheckIndexedDB) {
-      const localBlob = await checkIndexedDbBlob(hasPublicRemoteOrServerUrl ? 650 : 2000);
-      if (localBlob) {
-        const activeBlobUrl = URL.createObjectURL(localBlob);
-        setResolvedVideoUrl(activeBlobUrl);
-        setIsLoadingVideo(false);
-        tryHealVideoInBackground(localBlob, rawUrl, video);
         return;
       }
     }
 
-    // 5. For legacy server disk /uploads/ paths, verify existence via HEAD before mounting <video>;
-    //    if missing on server (e.g. after restart), recover seamlessly from browser IndexedDB or Firestore chunks
+    // 5. For legacy server disk /uploads/ paths, stream directly if backend is alive, else recover from IndexedDB or Firestore chunks
     if (isServerUploadPath) {
-      let serverFileExists = false;
-      try {
-        const headRes = await fetch(rawUrl, { method: 'HEAD' });
-        const contentType = (headRes.headers.get('content-type') || '').toLowerCase();
-        serverFileExists = headRes.ok && !contentType.includes('text/html');
-      } catch {
-        serverFileExists = false;
-      }
-
-      if (serverFileExists) {
+      const streamMode = await isStreamingVideoReady();
+      if (streamMode === 'backend') {
         setResolvedVideoUrl(rawUrl);
         setIsLoadingVideo(false);
         return;
       }
 
       if (triedIndexedDbRef.current !== video.id) {
-        const localBlob = await checkIndexedDbBlob(1800);
+        const localBlob = await checkIndexedDbBlob(800);
         if (localBlob) {
-          const activeBlobUrl = URL.createObjectURL(localBlob);
+          const activeBlobUrl = setCachedMemoryVideoBlob(video.id, localBlob);
           setResolvedVideoUrl(activeBlobUrl);
           setIsLoadingVideo(false);
           tryHealVideoInBackground(localBlob, rawUrl, video);
@@ -392,8 +448,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       triedCloudChunksRef.current = video.id;
       const cloudBlob = await fetchVideoBlobFromFirestoreChunks(video.id);
       if (cloudBlob && cloudBlob.size > 0) {
-        saveLocalVideoBlob(video.id, cloudBlob).catch(() => {});
-        setResolvedVideoUrl(URL.createObjectURL(cloudBlob));
+        const cachedUrl = setCachedMemoryVideoBlob(video.id, cloudBlob);
+        setResolvedVideoUrl(cachedUrl);
         setIsLoadingVideo(false);
         return;
       }
@@ -413,9 +469,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     // 7. Final safety check in IndexedDB & Firestore chunks if local-only or invalid URL
     if (triedIndexedDbRef.current !== video.id) {
-      const localBlob = await checkIndexedDbBlob(1200);
+      const localBlob = await checkIndexedDbBlob(600);
       if (localBlob) {
-        const activeBlobUrl = URL.createObjectURL(localBlob);
+        const activeBlobUrl = setCachedMemoryVideoBlob(video.id, localBlob);
         setResolvedVideoUrl(activeBlobUrl);
         setIsLoadingVideo(false);
         tryHealVideoInBackground(localBlob, rawUrl, video);
@@ -427,8 +483,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       triedCloudChunksRef.current = video.id;
       const cloudBlob = await fetchVideoBlobFromFirestoreChunks(video.id);
       if (cloudBlob && cloudBlob.size > 0) {
-        saveLocalVideoBlob(video.id, cloudBlob).catch(() => {});
-        setResolvedVideoUrl(URL.createObjectURL(cloudBlob));
+        const cachedUrl = setCachedMemoryVideoBlob(video.id, cloudBlob);
+        setResolvedVideoUrl(cachedUrl);
         setIsLoadingVideo(false);
         return;
       }
@@ -441,20 +497,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   useEffect(() => {
     loadSource();
-
-    return () => {
-      if (resolvedVideoUrl && resolvedVideoUrl.startsWith('blob:') && !video?.isPrivatePhoneVideo) {
-        URL.revokeObjectURL(resolvedVideoUrl);
-      }
-    };
   }, [video?.id, video?.videoUrl]);
 
-  // If video is locked, directly trigger Rewarded Ad without needing extra clicks
+  // If video is Ad-locked (not Coin-locked), directly trigger Rewarded Ad
   useEffect(() => {
-    if (isLocked && video && onRequestUnlockVideo) {
+    if (isLocked && !isCoinLocked && video && onRequestUnlockVideo) {
       onRequestUnlockVideo(video);
     }
-  }, [isLocked, video?.id]);
+  }, [isLocked, isCoinLocked, video?.id]);
 
   if (!video) return null;
 
@@ -546,8 +596,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setIsUpdatingSource(false);
   };
 
-  const isYouTubeEmbed = parseYouTubeUrl(resolvedVideoUrl || video.videoUrl).isYouTube;
-  const youtubeEmbedUrl = parseYouTubeUrl(resolvedVideoUrl || video.videoUrl).embedUrl;
+  const parsedYt = parseYouTubeUrl(resolvedVideoUrl || video.videoUrl);
+  const isYouTubeEmbed = parsedYt.isYouTube;
+  const youtubeEmbedUrl = parsedYt.embedUrl
+    ? `${parsedYt.embedUrl}${parsedYt.embedUrl.includes('?') ? '&' : '?'}autoplay=1&playsinline=1`
+    : undefined;
   const isRecoveryOrLockView = isLocked || isLocalDeviceMissing || videoError;
 
   return (
@@ -669,29 +722,92 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             /* Locked Video Screen */
             <div className="flex flex-col items-center justify-center p-4 sm:p-8 text-center max-w-md mx-auto space-y-4 animate-in fade-in">
               <div className="w-16 h-16 rounded-3xl bg-amber-500/20 border border-amber-500/40 text-amber-300 flex items-center justify-center shadow-xl shadow-amber-500/20 animate-pulse">
-                <Lock className="w-8 h-8 text-amber-400" />
+                {isCoinLocked ? <Coins className="w-8 h-8 text-amber-400" /> : <Lock className="w-8 h-8 text-amber-400" />}
               </div>
 
-              <div className="space-y-1">
-                <h4 className="text-base sm:text-lg font-bold text-white">
-                  অনলাইন ভিডিও রিল লক করা আছে
-                </h4>
-                <p className="text-xs text-[#9da4b8] leading-relaxed">
-                  ভিডিওটি উপভোগ করতে একটি Google AdMob রিওয়ার্ডেড বিজ্ঞাপন দেখুন। বিজ্ঞাপন শেষ হলেই সম্পূর্ণ ভিডিও প্লেয়ার উন্মুক্ত হবে।
-                </p>
-              </div>
+              {isCoinLocked ? (
+                <>
+                  <div className="space-y-1">
+                    <h4 className="text-base sm:text-lg font-bold text-white">
+                      কয়েন লক ব্লার ভিডিও
+                    </h4>
+                    <p className="text-xs text-[#c8cde0] leading-relaxed">
+                      পুরো ভিডিও দেখতে <span className="font-black text-amber-300">{coinCost} Coins</span> দিয়ে আনলক করুন।
+                    </p>
+                    <p className="text-[11px] font-bold text-[#9da4b8]">
+                      আপনার ব্যালেন্স: <span className="text-amber-300">{userCoins} Coins</span>
+                    </p>
+                  </div>
 
-              <button
-                type="button"
-                onClick={() => {
-                  soundFX.playPop();
-                  if (onRequestUnlockVideo) onRequestUnlockVideo(video);
-                }}
-                className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl shadow-amber-500/30 active:scale-95 transition-all flex items-center gap-2 border border-white/20"
-              >
-                <Award className="w-4 h-4 text-amber-200 fill-amber-200" />
-                <span>Watch Ad to Unlock Video</span>
-              </button>
+                  {!userProfile?.phone && !userProfile?.isLoggedIn ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        if (onRequireLogin) onRequireLogin();
+                      }}
+                      className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl active:scale-95 transition-all"
+                    >
+                      আনলক করতে লগইন করুন
+                    </button>
+                  ) : userCoins >= coinCost ? (
+                    <button
+                      type="button"
+                      disabled={isUnlockingCoins}
+                      onClick={async () => {
+                        if (!video || !onUnlockWithCoins) return;
+                        soundFX.playPop();
+                        setIsUnlockingCoins(true);
+                        try {
+                          await onUnlockWithCoins(video);
+                          soundFX.playSuccess();
+                        } finally {
+                          setIsUnlockingCoins(false);
+                        }
+                      }}
+                      className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl shadow-amber-500/30 active:scale-95 transition-all flex items-center gap-2 border border-white/20 disabled:opacity-60"
+                    >
+                      <Coins className="w-4 h-4 text-amber-200" />
+                      <span>{isUnlockingCoins ? 'আনলক হচ্ছে...' : `${coinCost} Coins দিয়ে আনলক করুন`}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        if (onOpenCoinRecharge) onOpenCoinRecharge();
+                      }}
+                      className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 hover:opacity-95 text-black text-xs font-extrabold shadow-xl active:scale-95 transition-all flex items-center gap-2"
+                    >
+                      <Coins className="w-4 h-4" />
+                      <span>কয়েন রিচার্জ করুন (Buy Coins)</span>
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <h4 className="text-base sm:text-lg font-bold text-white">
+                      অনলাইন ভিডিও রিল লক করা আছে
+                    </h4>
+                    <p className="text-xs text-[#9da4b8] leading-relaxed">
+                      ভিডিওটি উপভোগ করতে একটি Google AdMob রিওয়ার্ডেড বিজ্ঞাপন দেখুন। বিজ্ঞাপন শেষ হলেই সম্পূর্ণ ভিডিও প্লেয়ার উন্মুক্ত হবে।
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playPop();
+                      if (onRequestUnlockVideo) onRequestUnlockVideo(video);
+                    }}
+                    className="px-6 py-3.5 rounded-2xl bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl shadow-amber-500/30 active:scale-95 transition-all flex items-center gap-2 border border-white/20"
+                  >
+                    <Award className="w-4 h-4 text-amber-200 fill-amber-200" />
+                    <span>Watch Ad to Unlock Video</span>
+                  </button>
+                </>
+              )}
             </div>
           ) : (!resolvedVideoUrl && isLoadingVideo) ? (
             /* Loading Video Indicator - only before video URL is resolved */
@@ -788,6 +904,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             /* Standard HTML5 Video Player */
             <div className="relative w-full h-full flex items-center justify-center">
               <video
+                ref={(el) => {
+                  videoElRef.current = el;
+                }}
                 key={resolvedVideoUrl}
                 src={resolvedVideoUrl}
                 poster={video.thumbnailUrl}
@@ -795,18 +914,41 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 autoPlay
                 playsInline
                 preload="auto"
-                onWaiting={() => {
-                  setIsLoadingVideo(true);
-                  setTimeout(() => setIsLoadingVideo(false), 4000);
+                onWaiting={(e) => {
+                  const el = e.currentTarget;
+                  if (el.readyState >= 3) return;
+                  clearWaitingTimer();
+                  waitingTimerRef.current = window.setTimeout(() => {
+                    if (el.readyState < 3) setIsLoadingVideo(true);
+                  }, 280);
                 }}
-                onPlaying={() => setIsLoadingVideo(false)}
-                onCanPlay={() => setIsLoadingVideo(false)}
-                onLoadedMetadata={() => setIsLoadingVideo(false)}
-                onLoadedData={() => setIsLoadingVideo(false)}
+                onPlaying={() => {
+                  clearWaitingTimer();
+                  setIsLoadingVideo(false);
+                  setNeedsTapToPlay(false);
+                }}
+                onCanPlay={(e) => {
+                  clearWaitingTimer();
+                  setIsLoadingVideo(false);
+                  attemptOneClickPlay(e.currentTarget);
+                }}
+                onLoadedMetadata={(e) => {
+                  clearWaitingTimer();
+                  setIsLoadingVideo(false);
+                  attemptOneClickPlay(e.currentTarget);
+                }}
+                onLoadedData={() => {
+                  clearWaitingTimer();
+                  setIsLoadingVideo(false);
+                }}
                 onTimeUpdate={() => {
+                  clearWaitingTimer();
                   if (isLoadingVideo) setIsLoadingVideo(false);
                 }}
-                onEnded={() => setIsLoadingVideo(false)}
+                onEnded={() => {
+                  clearWaitingTimer();
+                  setIsLoadingVideo(false);
+                }}
                 onError={async (e) => {
                   console.warn('Video element playback error for:', resolvedVideoUrl, e);
                   if (triedIndexedDbRef.current !== video.id && !resolvedVideoUrl.startsWith('blob:')) {
@@ -814,7 +956,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                     try {
                       const localBlob = await getLocalVideoBlob(video.id);
                       if (localBlob && localBlob.size > 0) {
-                        const activeBlobUrl = URL.createObjectURL(localBlob);
+                        const activeBlobUrl = setCachedMemoryVideoBlob(video.id, localBlob);
                         setResolvedVideoUrl(activeBlobUrl);
                         setVideoError(false);
                         setIsLoadingVideo(false);
@@ -829,8 +971,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       const targetId = extractStreamVideoId(resolvedVideoUrl) || video.id;
                       const cloudBlob = await fetchVideoBlobFromFirestoreChunks(targetId);
                       if (cloudBlob && cloudBlob.size > 0) {
-                        saveLocalVideoBlob(video.id, cloudBlob).catch(() => {});
-                        setResolvedVideoUrl(URL.createObjectURL(cloudBlob));
+                        setResolvedVideoUrl(setCachedMemoryVideoBlob(video.id, cloudBlob));
                         setVideoError(false);
                         setIsLoadingVideo(false);
                         return;
@@ -842,6 +983,45 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 }}
                 className="w-full h-full object-contain"
               />
+              {isAutoMuted && !needsTapToPlay && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const el = videoElRef.current;
+                    if (el) {
+                      el.muted = !el.muted;
+                      setIsAutoMuted(el.muted);
+                    }
+                  }}
+                  className="absolute top-3 right-3 z-20 px-3 py-1.5 rounded-full bg-black/80 hover:bg-black text-white border border-white/25 text-[11px] font-bold flex items-center gap-1.5 shadow-lg backdrop-blur-md cursor-pointer"
+                >
+                  <VolumeX className="w-3.5 h-3.5 text-amber-300" />
+                  <span>সাউন্ড অন করুন</span>
+                </button>
+              )}
+              {needsTapToPlay && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = videoElRef.current;
+                    if (el) {
+                      el.muted = false;
+                      setIsAutoMuted(false);
+                      el.play().then(() => setNeedsTapToPlay(false)).catch(() => {
+                        el.muted = true;
+                        setIsAutoMuted(true);
+                        el.play().then(() => setNeedsTapToPlay(false)).catch(() => {});
+                      });
+                    }
+                  }}
+                  className="absolute inset-0 z-20 flex items-center justify-center bg-black/45 cursor-pointer"
+                >
+                  <span className="w-16 h-16 rounded-full bg-gradient-to-tr from-[#ff35bb] to-[#8b4dff] text-white flex items-center justify-center shadow-2xl">
+                    <Play className="w-7 h-7 fill-white ml-1" />
+                  </span>
+                </button>
+              )}
               {isLoadingVideo && (
                 <div className="absolute inset-0 bg-black/40 flex items-center justify-center pointer-events-none">
                   <Loader2 className="w-8 h-8 text-[#ff35bb] animate-spin" />
@@ -856,12 +1036,6 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               onClick={() => {
-                if (!userProfile?.isLoggedIn || !userProfile?.phone) {
-                  soundFX.playPop();
-                  if (onRequireLogin) onRequireLogin();
-                  else onToggleLike(video.id);
-                  return;
-                }
                 soundFX.playHeart();
                 onToggleLike(video.id);
               }}

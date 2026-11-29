@@ -29,7 +29,7 @@ import { soundFX } from '../utils/audio';
 import { AdBanner } from '../components/AdBanner';
 import { compressImageFile } from '../utils/imageCompressor';
 import { copyToClipboard } from '../utils/clipboard';
-import { shareAppWithLogo, downloadShareLogoCard } from '../utils/share';
+import { shareAppWithLogo, downloadShareLogoCard, buildPublicShareUrl } from '../utils/share';
 import { LoginModal } from '../components/LoginModal';
 
 interface ProfileViewProps {
@@ -51,6 +51,7 @@ interface ProfileViewProps {
   isAdmin?: boolean;
   isPwaInstalled?: boolean;
   onOpenInstallModal?: () => void;
+  onRequireLogin?: (reasonBn: string, onAfterLogin?: () => void) => boolean;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -72,6 +73,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   isAdmin = false,
   isPwaInstalled = false,
   onOpenInstallModal,
+  onRequireLogin,
 }) => {
   // Login pop-up modal state
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
@@ -94,32 +96,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
   const isLoggedIn = Boolean(userProfile.isLoggedIn && (userProfile.phone || userProfile.name));
 
-  // Prefer customShareUrl if configured; automatically use own custom domain when hosted outside run.app
-  const getPublicAppUrl = () => {
-    let url = bannerConfig?.customShareUrl?.trim();
-    const isCustomDomain =
-      typeof window !== 'undefined' &&
-      !window.location.hostname.includes('.run.app') &&
-      window.location.hostname !== 'localhost' &&
-      window.location.hostname !== '127.0.0.1';
-
-    if (url && !url.includes('vercel.app') && !(isCustomDomain && url.includes('ais-pre-'))) {
-      if (url.includes('ais-dev-')) {
-        url = url.replace('ais-dev-', 'ais-pre-');
-      }
-      return url;
-    }
-    if (typeof window !== 'undefined') {
-      const origin = window.location.origin;
-      if (origin.includes('ais-dev-')) {
-        return origin.replace('ais-dev-', 'ais-pre-');
-      }
-      return origin;
-    }
-    return 'https://suzika-call-pic.web.app';
-  };
-
-  const PUBLIC_APP_URL = getPublicAppUrl();
+  const PUBLIC_APP_URL = buildPublicShareUrl(
+    bannerConfig?.customShareUrl,
+    bannerConfig?.linkPreviewUpdatedAt
+  );
 
   const handleCopyAppLink = async () => {
     soundFX.playSuccess();
@@ -133,23 +113,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const handleNativeShare = async () => {
     soundFX.playSuccess();
     setShareStatusNote(null);
-    const result = await shareAppWithLogo(PUBLIC_APP_URL);
+    const result = await shareAppWithLogo(
+      PUBLIC_APP_URL,
+      bannerConfig?.linkPreviewImageUrl,
+      bannerConfig?.linkPreviewTitle
+    );
     if (result.method === 'clipboard' && result.ok) {
       setCopiedLink(true);
-      setShareStatusNote('এই ব্রাউজারে সরাসরি ইমেজ শেয়ার সাপোর্ট নেই—লিংক কপি হয়েছে। নিচ থেকে লোগো সেভ করে ইমুতে পাঠাতে পারেন।');
+      setShareStatusNote('এই ব্রাউজারে সরাসরি ইমেজ শেয়ার সাপোর্ট নেই—লিংক কপি হয়েছে। নিচ থেকে প্রিভিউ ছবি সেভ করে ইমুতে পাঠাতে পারেন।');
       setTimeout(() => setCopiedLink(false), 2500);
     } else if (result.method === 'native-url' && result.ok) {
-      setShareStatusNote('শেয়ার করা হয়েছে! ইমুতে লোগো সহ পাঠাতে নিচ থেকে "লোগো ছবি সেভ" করে লিংকের সাথে দিন।');
+      setShareStatusNote('শেয়ার করা হয়েছে! ইমুতে ছবিসহ পাঠাতে নিচ থেকে "প্রিভিউ ছবি সেভ" করে লিংকের সাথে দিন।');
     }
   };
 
   const handleDownloadLogoCard = async () => {
     soundFX.playSuccess();
     await copyToClipboard(PUBLIC_APP_URL);
-    const ok = await downloadShareLogoCard();
+    const ok = await downloadShareLogoCard(bannerConfig?.linkPreviewImageUrl);
     if (ok) {
       setCopiedLink(true);
-      setShareStatusNote('SUZIKA লোগো ছবি সেভ হয়েছে ও লিংক কপি হয়েছে! এখন ইমুতে ছবি+লিংক একসাথে পাঠান।');
+      setShareStatusNote('প্রিভিউ ছবি সেভ হয়েছে ও লিংক কপি হয়েছে! এখন ইমু বা হোয়াটসঅ্যাপে ছবি+লিংক একসাথে পাঠান।');
       setTimeout(() => setCopiedLink(false), 3000);
     }
   };
@@ -188,9 +172,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   // Send message to Suzika / Admin
   const handleAdminSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!adminMsgText.trim()) return;
+    const text = adminMsgText.trim();
+    if (!text) return;
     soundFX.playSuccess();
-    onSendMessageToAdmin(adminMsgText.trim(), msgCategory);
+    onSendMessageToAdmin(text, msgCategory);
     setAdminMsgText('');
     setSentNotice('মেসেজটি সফলভাবে সুজিকার এডমিন ডেস্কে পাঠানো হয়েছে। খুব দ্রুত রিপ্লাই পাবেন!');
     setTimeout(() => setSentNotice(null), 4000);
@@ -233,7 +218,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           <div>
             <h2 className="font-display font-black text-xl text-white">আপনার প্রোফাইল</h2>
             <p className="text-xs text-[#d5cce7] mt-1">
-              ছবি ও ভিডিওতে লাইক দেওয়া এবং কমেন্ট করার জন্য লগইন করুন।
+              লগইন ছাড়াই অ্যাপের সব ছবি, ভিডিও, লাইক, কমেন্ট ও ফিচার ব্যবহার করতে পারবেন। কয়েন ও অ্যাকাউন্ট সেভ রাখতে চাইলে ঐচ্ছিকভাবে লগইন করতে পারেন।
             </p>
           </div>
 
@@ -431,14 +416,31 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         </div>
 
-        {/* Action Buttons: Share With Logo, WhatsApp, Browser Open */}
+        {/* Active Link Preview Card Thumbnail */}
+        <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-[#0b0e18] border border-[#252a3d]">
+          <img
+            src={(bannerConfig?.linkPreviewImageUrl || '').trim() || '/link-preview-v4.jpg'}
+            alt="Link Preview"
+            className="w-24 h-[50px] rounded-lg object-cover border border-[#ff35bb]/40 shrink-0"
+          />
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-bold text-white truncate">
+              {bannerConfig?.linkPreviewTitle || 'SUZIKA Call Pic – HD Photo Gallery & Video Reels'}
+            </div>
+            <div className="text-[10px] text-[#9da4b8] line-clamp-2">
+              {bannerConfig?.linkPreviewDescription || 'ইমু / হোয়াটসঅ্যাপে শেয়ার করলে এই Fit Preview ছবিটি দেখাবে'}
+            </div>
+          </div>
+        </div>
+
+        {/* Action Buttons: Share With Preview, WhatsApp, Browser Open */}
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <button
             onClick={handleNativeShare}
             className="flex-1 min-w-[150px] px-3.5 py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white flex items-center justify-center gap-1.5 shadow-lg shadow-[#ff35bb]/20 hover:opacity-95 active:scale-95 transition-all"
           >
             <Share2 className="w-3.5 h-3.5" />
-            <span>লোগোসহ শেয়ার করুন</span>
+            <span>ছবিসহ শেয়ার করুন</span>
           </button>
 
           <a
@@ -468,7 +470,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             className="w-full px-3.5 py-2 rounded-xl text-xs font-bold bg-[#151a2d] hover:bg-[#1e2642] text-[#ff80d5] border border-[#ff35bb]/35 flex items-center justify-center gap-1.5 transition-all active:scale-95"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>SUZIKA লোগো ছবি সেভ + লিংক কপি (ইমুতে পাঠাতে)</span>
+            <span>প্রিভিউ ছবি সেভ + লিংক কপি (ইমুতে পাঠাতে)</span>
           </button>
         </div>
 
@@ -479,7 +481,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         )}
 
         <p className="text-[11px] text-[#9da4b8] bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 leading-relaxed">
-          💡 ইমুতে <strong className="text-white">ais-pre-...run.app</strong> লিংক একা পাঠালে Google-এর গেটওয়ে &quot;Cookie check&quot; দেখায়। স্থায়ীভাবে যেকোনো লিংক পেস্টে অটো-লোগো দেখাতে চাইলে অ্যাপটি পাবলিক ডোমেইনে (যেমন Firebase Hosting) ডিপ্লয় করতে হবে, অথবা উপরের <strong className="text-[#ff80d5]">&quot;SUZIKA লোগো ছবি সেভ + লিংক কপি&quot;</strong> দিয়ে পাঠাতে পারেন।
+          💡 ইমুতে দ্রুত প্রিভিউ ছবিসহ পাঠাতে উপরের <strong className="text-[#ff80d5]">&quot;ছবিসহ শেয়ার করুন&quot;</strong> বা <strong className="text-[#ff80d5]">&quot;প্রিভিউ ছবি সেভ + লিংক কপি&quot;</strong> ব্যবহার করুন। আর শুধু <code className="text-white">suzika-call-pic.web.app/xx</code> লিংক পেস্টে নতুন ছবি দেখাতে চাইলে অ্যাডমিন প্যানেল থেকে ছবি সেভের পর একবার <code className="text-[#00d2ff]">npm run build &amp;&amp; firebase deploy --only hosting</code> দিয়ে সাইটটি আপডেট করতে হবে।
         </p>
 
         {/* Vital Instruction: Address Bar vs Google Search */}

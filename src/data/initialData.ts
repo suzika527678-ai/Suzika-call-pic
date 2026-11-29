@@ -91,6 +91,10 @@ export const DEFAULT_BANNER_CONFIG: AppBannerConfig = {
   googleAdSlotRewarded: '6716506951',
   adMode: 'google_adsense',
   customShareUrl: 'https://ais-pre-xxnlcelsjsskkuifh3xj2g-772740332293.asia-northeast1.run.app',
+  linkPreviewImageUrl: '',
+  linkPreviewTitle: 'SUZIKA Call Pic – HD Photo Gallery & Video Reels',
+  linkPreviewDescription: 'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.',
+  linkPreviewUpdatedAt: 0,
 };
 
 export const INITIAL_PROFILE: UserProfile = {

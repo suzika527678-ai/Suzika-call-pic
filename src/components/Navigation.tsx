@@ -55,7 +55,7 @@ export const Navigation: React.FC<NavigationProps> = ({
   ];
 
   return (
-    <nav className={`z-40 w-full max-w-full overflow-hidden backdrop-blur-xl px-1 sm:px-2 py-2 safe-area-bottom transition-all duration-300 ${
+    <nav className={`z-40 w-full max-w-full overflow-visible backdrop-blur-xl px-1 sm:px-2 pt-2.5 pb-2 safe-area-bottom transition-all duration-300 ${
       isAdmin 
         ? 'bg-[#140b02]/95 border-t border-[#ffd700]/40 shadow-[0_-5px_25px_rgba(255,183,3,0.15)]' 
         : 'bg-[#0c0f1c]/95 border-t border-[#252a3d]'
@@ -65,6 +65,7 @@ export const Navigation: React.FC<NavigationProps> = ({
       <div className="w-full max-w-2xl mx-auto grid grid-cols-5 items-center">
         {navItems.map((item) => {
           const isActive = currentTab === item.id;
+          const isPrivateTab = item.id === 'private';
           return (
             <button
               key={item.id}
@@ -74,12 +75,27 @@ export const Navigation: React.FC<NavigationProps> = ({
               }}
               className={`relative flex flex-col items-center justify-center py-1 px-1 rounded-xl transition-all duration-150 min-h-[48px] ${
                 isActive
-                  ? isAdmin ? 'text-[#ffd700]' : 'text-[#ff35bb]'
+                  ? isAdmin
+                    ? 'text-[#ffd700]'
+                    : 'text-[#ff35bb]'
                   : 'text-[#8e96ad] hover:text-[#d5d9e8] hover:bg-[#151a2d]/40'
               }`}
             >
               {/* Icon with optional notification pill */}
               <div className="relative">
+                {isPrivateTab && (
+                  <span
+                    aria-hidden="true"
+                    className="private-fire absolute -top-[15px] left-1/2 -translate-x-1/2 z-20"
+                  >
+                    <span className="private-fire-glow" />
+                    <span className="private-fire-outer" />
+                    <span className="private-fire-mid" />
+                    <span className="private-fire-core" />
+                    <span className="private-fire-spark private-fire-spark-1" />
+                    <span className="private-fire-spark private-fire-spark-2" />
+                  </span>
+                )}
                 <div className={`transition-transform duration-200 ${
                   isActive 
                     ? isAdmin 
@@ -110,9 +126,7 @@ export const Navigation: React.FC<NavigationProps> = ({
               {/* Active Bottom Glow Indicator */}
               {isActive && (
                 <div className={`absolute -bottom-1 w-6 h-0.5 rounded-full ${
-                  isAdmin 
-                    ? 'bg-gradient-to-r from-[#ffd700] via-[#ff9800] to-[#ff35bb]' 
-                    : 'bg-gradient-to-r from-[#ff35bb] to-[#8b4dff]'
+                  isAdmin ? 'bg-gradient-to-r from-[#ffd700] via-[#ff9800] to-[#ff35bb]' : 'bg-gradient-to-r from-[#ff35bb] to-[#8b4dff]'
                 }`} />
               )}
             </button>

@@ -18,31 +18,31 @@
     <!-- PWA Manifest & Complete Own Brand Icons -->
     <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
     <!-- CANONICAL_TAG -->
-    <link rel="icon" href="/favicon.ico?v=4" sizes="any" />
-    <link rel="shortcut icon" href="/favicon.ico?v=4" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg?v=4" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=4" />
-    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=4" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png?v=4" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=4" />
+    <link rel="icon" href="/favicon.ico?v=5" sizes="any" />
+    <link rel="shortcut icon" href="/favicon.ico?v=5" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg?v=5" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png?v=5" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png?v=5" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png?v=5" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=5" />
 
     <!-- Open Graph Metadata (Facebook, WhatsApp, IMO, Messenger, Telegram) -->
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="SUZIKA Call Pic" />
     <meta property="og:locale" content="en_US" />
-    <meta property="og:url" content="https://suzika-call-pic.web.app/" />
+    <meta property="og:updated_time" content="2026-11-22T14:00:00Z" />
     <meta property="og:title" content="SUZIKA Call Pic – HD Photo Gallery & Video Reels" />
     <meta
       property="og:description"
       content="SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop."
     />
-    <link rel="image_src" href="https://suzika-call-pic.web.app/og-image.png?v=5" />
-    <meta property="og:image" content="https://suzika-call-pic.web.app/og-image.png?v=5" />
-    <meta property="og:image:secure_url" content="https://suzika-call-pic.web.app/og-image.png?v=5" />
-    <meta property="og:image:type" content="image/png" />
+    <link rel="image_src" href="https://suzika-call-pic.web.app/link-preview-v4.jpg" />
+    <meta property="og:image" content="https://suzika-call-pic.web.app/link-preview-v4.jpg" />
+    <meta property="og:image:secure_url" content="https://suzika-call-pic.web.app/link-preview-v4.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="SUZIKA Call Pic Official App" />
+    <meta property="og:image:alt" content="SUZIKA Call Pic – Link Preview" />
 
     <!-- Twitter Card Metadata -->
     <meta name="twitter:card" content="summary_large_image" />
@@ -51,7 +51,7 @@
       name="twitter:description"
       content="SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop."
     />
-    <meta name="twitter:image" content="https://suzika-call-pic.web.app/og-image.png?v=5" />
+    <meta name="twitter:image" content="https://suzika-call-pic.web.app/link-preview-v4.jpg" />
 
     <!-- Schema.org Structured Data -->
     <script type="application/ld+json">
@@ -63,7 +63,7 @@
         "applicationCategory": "EntertainmentApplication",
         "operatingSystem": "Android, iOS, Web",
         "description": "SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.",
-        "image": "https://suzika-call-pic.web.app/og-image.png?v=5",
+        "image": "https://suzika-call-pic.web.app/link-preview-v4.jpg",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -72,12 +72,21 @@
       }
     </script>
 
+    <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link
+        href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap"
+        rel="stylesheet"
+      />
+    </noscript>
 
     <!-- Instant Branded Startup Splash Styles (Renders at 0ms before JS bundle) -->
     <style>
@@ -93,7 +102,7 @@
           radial-gradient(circle at 22% 18%, rgba(255, 53, 187, 0.16), transparent 46%),
           radial-gradient(circle at 78% 82%, rgba(0, 210, 255, 0.14), transparent 46%),
           #080a12;
-        transition: opacity 0.4s ease, transform 0.4s ease, visibility 0.4s ease;
+        transition: opacity 0.18s ease, transform 0.18s ease, visibility 0.18s ease;
         font-family: 'Outfit', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
       }
       #suzika-boot-splash.suzika-splash-hide {
@@ -104,39 +113,39 @@
       }
       .suzika-splash-badge-wrap {
         position: relative;
-        width: 108px;
-        height: 108px;
+        width: 158px;
+        height: 158px;
         display: flex;
         align-items: center;
         justify-content: center;
       }
       .suzika-splash-ring {
         position: absolute;
-        inset: -8px;
-        border-radius: 30px;
-        padding: 2.5px;
-        background: conic-gradient(from 0deg, #ff35bb, #8b4dff, #00d2ff, #ff35bb);
+        inset: -10px;
+        border-radius: 42px;
+        padding: 3.5px;
+        background: conic-gradient(from 0deg, #ff1e8a, #ffd166, #00f5a0, #00d2ff, #8b4dff, #ff1e8a);
         -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
         -webkit-mask-composite: xor;
         mask-composite: exclude;
-        animation: suzika-spin-ring 2.6s linear infinite;
+        animation: suzika-spin-ring 2.4s linear infinite;
       }
       .suzika-splash-glow {
         position: absolute;
-        inset: -18px;
-        border-radius: 36px;
-        background: linear-gradient(135deg, rgba(255, 53, 187, 0.42), rgba(139, 77, 255, 0.35), rgba(0, 210, 255, 0.42));
-        filter: blur(22px);
+        inset: -26px;
+        border-radius: 48px;
+        background: linear-gradient(135deg, rgba(255, 30, 138, 0.58), rgba(255, 209, 102, 0.35), rgba(139, 77, 255, 0.5), rgba(0, 210, 255, 0.58));
+        filter: blur(28px);
         animation: suzika-pulse-glow 2s ease-in-out infinite;
       }
       .suzika-splash-logo {
         position: relative;
-        width: 92px;
-        height: 92px;
-        border-radius: 24px;
+        width: 140px;
+        height: 140px;
+        border-radius: 36px;
         overflow: hidden;
-        background: #0d101b;
-        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65);
+        background: linear-gradient(135deg, #ff1e8a, #8b4dff, #00d2ff);
+        box-shadow: 0 18px 46px rgba(255, 30, 138, 0.42), 0 8px 28px rgba(0, 210, 255, 0.35);
         animation: suzika-logo-breathe 2.2s ease-in-out infinite;
       }
       .suzika-splash-logo img {
@@ -146,15 +155,15 @@
         display: block;
       }
       .suzika-splash-title {
-        margin-top: 24px;
-        font-size: 26px;
+        margin-top: 28px;
+        font-size: 30px;
         font-weight: 900;
         letter-spacing: -0.02em;
         color: #ffffff;
         line-height: 1.1;
       }
       .suzika-splash-title span {
-        background: linear-gradient(90deg, #ff35bb, #b77bff, #00d2ff);
+        background: linear-gradient(90deg, #ff35bb, #ffd166, #00d2ff);
         -webkit-background-clip: text;
         background-clip: text;
         color: transparent;
@@ -224,12 +233,19 @@
       })();
     </script>
     <meta name="google-adsense-account" content="ca-pub-8091473961803972" />
-    <script
-      id="google-adsense-script"
-      async
-      src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-8091473961803972"
-      crossorigin="anonymous"
-    ></script>
+    <script>
+      window.addEventListener('load', function() {
+        setTimeout(function() {
+          if (document.getElementById('google-adsense-script')) return;
+          var s = document.createElement('script');
+          s.id = 'google-adsense-script';
+          s.async = true;
+          s.src = 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-8091473961803972';
+          s.crossOrigin = 'anonymous';
+          document.head.appendChild(s);
+        }, 1200);
+      });
+    </script>
   </head>
   <body class="bg-[#080a12] text-[#f7f7fb] selection:bg-[#ff35bb]/30 selection:text-white">
     <!-- Branded SUZIKA Call Pic Startup Splash Screen -->
@@ -240,14 +256,27 @@
         <div class="suzika-splash-logo">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" style="width:100%;height:100%;display:block;" aria-label="SUZIKA Call Pic Logo">
             <defs>
-              <linearGradient id="suzikaSplashGrad" x1="0%" y1="100%" x2="100%" y2="0%">
-                <stop offset="0%" stop-color="#ff35bb" />
-                <stop offset="50%" stop-color="#8b4dff" />
-                <stop offset="100%" stop-color="#00d2ff" />
+              <linearGradient id="suzikaSplashBg" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#ff1e8a" />
+                <stop offset="42%" stop-color="#8b4dff" />
+                <stop offset="78%" stop-color="#00d2ff" />
+                <stop offset="100%" stop-color="#00f5a0" />
+              </linearGradient>
+              <radialGradient id="suzikaSplashWarm" cx="22%" cy="18%" r="65%">
+                <stop offset="0%" stop-color="#ffd166" stop-opacity="0.72" />
+                <stop offset="55%" stop-color="#ff35bb" stop-opacity="0.2" />
+                <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+              </radialGradient>
+              <linearGradient id="suzikaSplashLetter" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#ffffff" />
+                <stop offset="70%" stop-color="#f5f3ff" />
+                <stop offset="100%" stop-color="#ffe58f" />
               </linearGradient>
             </defs>
-            <rect x="20" y="20" width="472" height="472" rx="112" fill="#0d101b" stroke="url(#suzikaSplashGrad)" stroke-width="26" />
-            <path d="M150 154 H362 L176 358 H362" fill="none" stroke="url(#suzikaSplashGrad)" stroke-width="64" stroke-linecap="round" stroke-linejoin="round" />
+            <rect x="8" y="8" width="496" height="496" rx="124" fill="url(#suzikaSplashBg)" />
+            <rect x="8" y="8" width="496" height="496" rx="124" fill="url(#suzikaSplashWarm)" />
+            <rect x="16" y="16" width="480" height="480" rx="116" fill="none" stroke="rgba(255,255,255,0.45)" stroke-width="10" />
+            <path d="M132 140 H380 L148 372 H380" fill="none" stroke="url(#suzikaSplashLetter)" stroke-width="72" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
         </div>
       </div>
@@ -269,11 +298,11 @@
         el.classList.add('suzika-splash-hide');
         setTimeout(function() {
           if (el && el.parentNode) el.parentNode.removeChild(el);
-        }, 450);
+        }, 200);
       };
       setTimeout(function() {
         if (window.__dismissSuzikaSplash) window.__dismissSuzikaSplash();
-      }, 6000);
+      }, 1500);
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>

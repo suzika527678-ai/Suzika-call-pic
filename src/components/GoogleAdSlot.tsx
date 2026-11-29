@@ -49,7 +49,10 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
   ctaText,
 }) => {
   const insRef = useRef<HTMLModElement>(null);
+  const adsterraFrameId = React.useId();
   const [adsenseFilled, setAdsenseFilled] = useState(false);
+  const [adsterraEmpty, setAdsterraEmpty] = useState(false);
+  const [bannerImgFailed, setBannerImgFailed] = useState(false);
 
   const isEnabled = Boolean(config?.enableAds || config?.enableWebAdSense);
   const adsenseClient = (config?.adsenseClientId || config?.googleAdClient || '').trim();
@@ -61,11 +64,37 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
   const isTestMode = config?.isTestMode === true;
 
   const webAdScriptUrl = (config?.webAdScriptUrl || '').trim() || 'https://bicea.org/14/093a72dbe61f55a96cba26f6e5414547';
-  const adsterraBannerKey = (config?.adsterraBannerKey || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-  const webBannerImageUrl = (config?.webBannerImageUrl || '').trim();
+
+  // Extract a valid Adsterra Zone Key ONLY (32-char hex or key inside <script> tag); never mangle an http(s) SmartLink URL into a fake key
+  const rawBannerKeyInput = (config?.adsterraBannerKey || '').trim();
+  const adsterraBannerKey = useMemo(() => {
+    if (!rawBannerKeyInput) return '';
+    if (rawBannerKeyInput.includes('<script')) {
+      const m = rawBannerKeyInput.match(/['"]?key['"]?\s*:\s*['"]([a-zA-Z0-9_-]{12,64})['"]/);
+      return m?.[1] || '';
+    }
+    if (/^https?:\/\//i.test(rawBannerKeyInput)) {
+      const m = rawBannerKeyInput.match(/\/([a-f0-9]{20,64})(?:[/?#]|$)/i);
+      return m?.[1] || '';
+    }
+    const cleaned = rawBannerKeyInput.replace(/[^a-zA-Z0-9_-]/g, '');
+    return /^[a-f0-9]{16,64}$/i.test(cleaned) ? cleaned : '';
+  }, [rawBannerKeyInput]);
+
+  const rawBannerImageUrl = (config?.webBannerImageUrl || '').trim();
   const webSmartLinkUrl = (config?.webSmartLinkUrl || '').trim();
-  const webBannerClickUrl = (config?.webBannerClickUrl || webSmartLinkUrl || '').trim();
+  const fallbackUrlFromKey = /^https?:\/\//i.test(rawBannerKeyInput) && !adsterraBannerKey ? rawBannerKeyInput : '';
+  const webBannerClickUrl = (config?.webBannerClickUrl || webSmartLinkUrl || fallbackUrlFromKey || '').trim();
   const hasExternalLink = Boolean(webBannerClickUrl && webBannerClickUrl.startsWith('http'));
+
+  // Only treat webBannerImageUrl as a direct image if it is a real image (not a duplicate SmartLink redirect page)
+  const webBannerImageUrl = useMemo(() => {
+    if (!rawBannerImageUrl || bannerImgFailed) return '';
+    if (rawBannerImageUrl === webSmartLinkUrl || rawBannerImageUrl === webBannerClickUrl) return '';
+    if (rawBannerImageUrl.startsWith('data:image/')) return rawBannerImageUrl;
+    if (/^https?:\/\//i.test(rawBannerImageUrl)) return rawBannerImageUrl;
+    return '';
+  }, [rawBannerImageUrl, webSmartLinkUrl, webBannerClickUrl, bannerImgFailed]);
 
   // Inject AdSense script once and push slot; detect genuine fill vs empty box
   useEffect(() => {
@@ -178,14 +207,53 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
     };
   }, [isEnabled, webAdScriptUrl]);
 
-  // Isolated srcDoc for Adsterra Banner (320x50 or 300x250)
+  useEffect(() => {
+    setAdsterraEmpty(false);
+    setBannerImgFailed(false);
+  }, [adsterraBannerKey, rawBannerImageUrl]);
+
+  useEffect(() => {
+    const handleMsg = (event: MessageEvent) => {
+      if (event.data && event.data.type === 'suzika-adsterra-slot-empty' && event.data.id === adsterraFrameId) {
+        setAdsterraEmpty(true);
+      }
+    };
+    window.addEventListener('message', handleMsg);
+    return () => window.removeEventListener('message', handleMsg);
+  }, [adsterraFrameId]);
+
+  // Isolated srcDoc for Adsterra Banner (320x50 or 300x250) with automatic empty/blocked detection
   const adsterraIframeDoc = useMemo(() => {
     if (!adsterraBannerKey) return '';
     const isRect = format === 'infeed' || format === 'rectangle';
     const w = isRect ? 300 : 320;
     const h = isRect ? 250 : 50;
-    return `<!doctype html><html><body style="margin:0;padding:0;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden;"><script type="text/javascript">atOptions={'key':'${adsterraBannerKey}','format':'iframe','height':${h},'width':${w},'params':{}};</script><script type="text/javascript" src="https://bicea.org/22/${adsterraBannerKey}"></script></body></html>`;
-  }, [adsterraBannerKey, format]);
+    return `<!doctype html><html><body style="margin:0;padding:0;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+<script>
+  (function(){
+    var done = false;
+    function notifyEmpty(){
+      if(done) return;
+      done = true;
+      try{ window.parent.postMessage({type:'suzika-adsterra-slot-empty',id:'${adsterraFrameId}'},'*'); }catch(e){}
+    }
+    window.__suzikaAdErr = notifyEmpty;
+    setTimeout(function(){
+      if(done) return;
+      var hasEl = false;
+      var els = document.querySelectorAll('iframe,img,a,ins,video');
+      for(var i=0;i<els.length;i++){
+        var r = els[i].getBoundingClientRect();
+        if(r.width >= 30 && r.height >= 20){ hasEl = true; break; }
+      }
+      if(!hasEl) notifyEmpty();
+    }, 3400);
+  })();
+</script>
+<script type="text/javascript">atOptions={'key':'${adsterraBannerKey}','format':'iframe','height':${h},'width':${w},'params':{}};</script>
+<script type="text/javascript" src="https://bicea.org/22/${adsterraBannerKey}" onerror="window.__suzikaAdErr && window.__suzikaAdErr()"></script>
+</body></html>`;
+  }, [adsterraBannerKey, format, adsterraFrameId]);
 
   if (!isEnabled) {
     return null;
@@ -198,11 +266,7 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
     cta: ctaText || (hasExternalLink ? 'অফার দেখুন' : 'ওপেন করুন'),
   };
 
-  const handleFallbackClick = () => {
-    if (hasExternalLink) {
-      window.open(webBannerClickUrl, '_blank', 'noopener,noreferrer');
-      return;
-    }
+  const handleInternalFallbackClick = () => {
     if (config?.mobileAppInstallUrl && config.mobileAppInstallUrl.trim()) {
       window.dispatchEvent(new CustomEvent('suzika-open-install-modal'));
       return;
@@ -216,7 +280,9 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
   // For ultra-compact sticky areas (like footer sticky bar above bottom nav):
   // If AdSense didn't fill AND no custom banner/Adsterra key/SmartLink is configured, stay completely collapsed
   // so it never clutters the mobile bottom viewport!
-  const hasRealWebAdOrSponsor = adsenseFilled || Boolean(adsterraBannerKey) || Boolean(webBannerImageUrl && webBannerClickUrl) || hasExternalLink;
+  const showAdsterraIframe = Boolean(!adsenseFilled && adsterraBannerKey && !adsterraEmpty);
+  const showBannerImage = Boolean(!adsenseFilled && !showAdsterraIframe && webBannerImageUrl && webBannerClickUrl);
+  const hasRealWebAdOrSponsor = adsenseFilled || showAdsterraIframe || showBannerImage || hasExternalLink;
   if (isCompact && !hasRealWebAdOrSponsor && !isTestMode) {
     return (
       adsenseClient.startsWith('ca-pub-') && adsenseSlot ? (
@@ -266,7 +332,7 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
       )}
 
       {/* Priority 2: Adsterra Live Banner Zone (iframe 320x50 or 300x250) */}
-      {!adsenseFilled && adsterraBannerKey && (
+      {showAdsterraIframe && (
         <div className="w-full max-w-full overflow-hidden rounded-2xl bg-[#111524] border border-[#252a3d] p-2 flex flex-col items-center justify-center gap-1.5">
           <div className="w-full flex items-center justify-between px-1 text-[10px] text-[#9da4b8]">
             <span>Sponsored · Adsterra Network</span>
@@ -284,7 +350,7 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
           <iframe
             title={`adsterra-${slotName}`}
             srcDoc={adsterraIframeDoc}
-            sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-same-origin"
+            sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-top-navigation-by-user-activation"
             width={isInfeed ? 300 : 320}
             height={isInfeed ? 250 : 50}
             className="border-0 overflow-hidden max-w-full rounded-lg bg-[#0b0e18]"
@@ -293,7 +359,7 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
       )}
 
       {/* Priority 3: Direct Uploaded / Partner Banner Image */}
-      {!adsenseFilled && !adsterraBannerKey && webBannerImageUrl && webBannerClickUrl && (
+      {showBannerImage && (
         <a
           href={webBannerClickUrl}
           target="_blank"
@@ -311,48 +377,112 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
             alt="Sponsored Banner"
             referrerPolicy="no-referrer"
             loading="lazy"
+            onError={() => setBannerImgFailed(true)}
             className={`w-full rounded-xl object-cover ${isCompact ? 'max-h-14' : isInfeed ? 'max-h-48' : 'max-h-28'}`}
           />
         </a>
       )}
 
       {/* Priority 4: Sleek Compact Branded / Adsterra SmartLink Banner (Zero Empty Void!) */}
-      {!adsenseFilled && !adsterraBannerKey && !(webBannerImageUrl && webBannerClickUrl) && (
+      {!adsenseFilled && !showAdsterraIframe && !showBannerImage && (
         isCompact ? (
-          <div
-            onClick={handleFallbackClick}
-            role="button"
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') handleFallbackClick();
-            }}
-            className="w-full max-w-full min-h-[44px] px-2.5 sm:px-3 py-2 rounded-xl bg-[#111524] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-colors flex items-center justify-between gap-2 sm:gap-3 cursor-pointer overflow-hidden"
-          >
-            <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div className="w-7 h-7 rounded-lg bg-[#1a2038] border border-[#2b3456] flex items-center justify-center shrink-0 text-[#ff35bb]">
-                <Sparkles className="w-3.5 h-3.5" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-[11px] font-semibold text-white truncate">
-                  {hasExternalLink ? 'Sponsored Partner Offer' : promoCopy.title}
+          hasExternalLink ? (
+            <a
+              href={webBannerClickUrl}
+              target="_blank"
+              rel="noopener noreferrer sponsored"
+              className="w-full max-w-full min-h-[44px] px-2.5 sm:px-3 py-2 rounded-xl bg-[#111524] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-colors flex items-center justify-between gap-2 sm:gap-3 cursor-pointer overflow-hidden"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <div className="w-7 h-7 rounded-lg bg-[#1a2038] border border-[#2b3456] flex items-center justify-center shrink-0 text-[#ff35bb]">
+                  <Sparkles className="w-3.5 h-3.5" />
                 </div>
-                <div className="text-[10px] text-[#9da4b8] truncate">
-                  {hasExternalLink ? 'Adsterra Direct · ক্লিক করে দেখুন' : 'SUZIKA Official Mobile Experience'}
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-semibold text-white truncate">
+                    Sponsored Partner Offer
+                  </div>
+                  <div className="text-[10px] text-[#9da4b8] truncate">
+                    Adsterra Direct · ক্লিক করে দেখুন
+                  </div>
                 </div>
               </div>
+              <span className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-[10px] sm:text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1">
+                <span>দেখুন</span>
+                <ArrowUpRight className="w-3 h-3" />
+              </span>
+            </a>
+          ) : (
+            <div
+              onClick={handleInternalFallbackClick}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') handleInternalFallbackClick();
+              }}
+              className="w-full max-w-full min-h-[44px] px-2.5 sm:px-3 py-2 rounded-xl bg-[#111524] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-colors flex items-center justify-between gap-2 sm:gap-3 cursor-pointer overflow-hidden"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <div className="w-7 h-7 rounded-lg bg-[#1a2038] border border-[#2b3456] flex items-center justify-center shrink-0 text-[#ff35bb]">
+                  <Sparkles className="w-3.5 h-3.5" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[11px] font-semibold text-white truncate">
+                    {promoCopy.title}
+                  </div>
+                  <div className="text-[10px] text-[#9da4b8] truncate">
+                    SUZIKA Official Mobile Experience
+                  </div>
+                </div>
+              </div>
+              <span className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-[10px] sm:text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1">
+                <span>ওপেন</span>
+                <ArrowUpRight className="w-3 h-3" />
+              </span>
             </div>
-            <span className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-[10px] sm:text-[11px] font-bold whitespace-nowrap shrink-0 flex items-center gap-1">
-              <span>{hasExternalLink ? 'দেখুন' : 'ওপেন'}</span>
-              <ArrowUpRight className="w-3 h-3" />
-            </span>
-          </div>
+          )
+        ) : hasExternalLink ? (
+          <a
+            href={webBannerClickUrl}
+            target="_blank"
+            rel="noopener noreferrer sponsored"
+            className={`block w-full max-w-full rounded-2xl bg-gradient-to-r from-[#13182b] via-[#111524] to-[#19142b] border border-[#272e47] hover:border-[#ff35bb]/45 transition-all cursor-pointer overflow-hidden ${
+              isInfeed ? 'p-3 sm:p-4' : 'px-2.5 sm:px-3.5 py-2.5 sm:py-3'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 sm:gap-3 min-w-0">
+              <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-[#ff35bb]/20 to-[#8b4dff]/20 border border-[#ff35bb]/30 flex items-center justify-center shrink-0 text-[#ff6cd0]">
+                  <Sparkles className="w-4 h-4 sm:w-5 sm:h-5" />
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5 text-[10px] text-[#9da4b8] truncate">
+                    <span className="truncate">{isTestMode ? 'Test Mode' : promoCopy.kicker}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-amber-300 font-medium shrink-0">Direct Link</span>
+                  </div>
+                  <h4 className="text-xs sm:text-sm font-bold text-white truncate mt-0.5">
+                    {title || promoCopy.title}
+                  </h4>
+                  <p className="text-[10px] sm:text-[11px] text-[#9da4b8] truncate">
+                    {subtitle || promoCopy.subtitle}
+                  </p>
+                </div>
+              </div>
+
+              <span className="min-h-[36px] sm:min-h-[40px] px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 active:scale-95 text-white text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 shadow-md shadow-[#ff35bb]/20 transition-all">
+                <span>{ctaText || promoCopy.cta}</span>
+                <ArrowUpRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+              </span>
+            </div>
+          </a>
         ) : (
           <div
-            onClick={handleFallbackClick}
+            onClick={handleInternalFallbackClick}
             role="button"
             tabIndex={0}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') handleFallbackClick();
+              if (e.key === 'Enter' || e.key === ' ') handleInternalFallbackClick();
             }}
             className={`w-full max-w-full rounded-2xl bg-gradient-to-r from-[#13182b] via-[#111524] to-[#19142b] border border-[#272e47] hover:border-[#ff35bb]/45 transition-all cursor-pointer overflow-hidden ${
               isInfeed ? 'p-3 sm:p-4' : 'px-2.5 sm:px-3.5 py-2.5 sm:py-3'
@@ -361,9 +491,7 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
             <div className="flex items-center justify-between gap-2 sm:gap-3 min-w-0">
               <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
                 <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-[#ff35bb]/20 to-[#8b4dff]/20 border border-[#ff35bb]/30 flex items-center justify-center shrink-0 text-[#ff6cd0]">
-                  {hasExternalLink ? (
-                    <Sparkles className="w-4 h-4 sm:w-5 sm:h-5" />
-                  ) : slotName.includes('video') ? (
+                  {slotName.includes('video') ? (
                     <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-[#8b4dff] text-[#8b4dff]" />
                   ) : (
                     <Smartphone className="w-4 h-4 sm:w-5 sm:h-5 text-[#00d2ff]" />
@@ -373,12 +501,6 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[10px] text-[#9da4b8] truncate">
                     <span className="truncate">{isTestMode ? 'Test Mode' : promoCopy.kicker}</span>
-                    {hasExternalLink && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-amber-300 font-medium shrink-0">Direct Link</span>
-                      </>
-                    )}
                   </div>
                   <h4 className="text-xs sm:text-sm font-bold text-white truncate mt-0.5">
                     {title || promoCopy.title}
@@ -393,7 +515,7 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleFallbackClick();
+                  handleInternalFallbackClick();
                 }}
                 className="min-h-[36px] sm:min-h-[40px] px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 active:scale-95 text-white text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 shadow-md shadow-[#ff35bb]/20 transition-all"
               >

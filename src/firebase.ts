@@ -1,6 +1,10 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import { 
-  getFirestore, 
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  CACHE_SIZE_UNLIMITED,
   collection, 
   doc, 
   onSnapshot, 
@@ -11,7 +15,9 @@ import {
   getDoc,
   getDocs,
   query,
+  where,
   orderBy,
+  limit,
   serverTimestamp,
   writeBatch
 } from 'firebase/firestore';
@@ -26,9 +32,23 @@ export const firebaseConfig = {
   measurementId: "G-PXPLE27797"
 };
 
-// Initialize Firebase safely
+// Initialize Firebase safely with persistent IndexedDB local cache for instant startup
 export const app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
-export const db = getFirestore(app);
+
+function createFirestoreInstance() {
+  try {
+    return initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager(),
+        cacheSizeBytes: CACHE_SIZE_UNLIMITED,
+      }),
+    });
+  } catch {
+    return getFirestore(app);
+  }
+}
+
+export const db = createFirestoreInstance();
 
 // Firestore collections references
 export const photosCollection = collection(db, 'photos');
@@ -50,7 +70,9 @@ export {
   getDoc,
   getDocs,
   query,
+  where,
   orderBy,
+  limit,
   serverTimestamp,
   writeBatch
 };

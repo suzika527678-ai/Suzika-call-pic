@@ -1,16 +1,17 @@
-import { PhotoItem, VideoItem } from '../types';
+import { PhotoItem, PrivateVideoItem, VideoItem } from '../types';
 
 /**
  * Robust IndexedDB Persistent Storage for ZUZika Call Pic (v4 Clean Storage).
- * Stores ONLY real user-uploaded photos, video reels, and media binary blobs.
+ * Stores ONLY real user-uploaded photos, video reels, private videos, and media binary blobs.
  * Completely purges and ignores any legacy dummy/Unsplash databases.
  */
 
 const DB_NAME = 'zuzika_media_storage_v4';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 const PHOTO_STORE = 'photos';
 const VIDEO_STORE = 'videos';
+const PRIVATE_VIDEO_STORE = 'private_videos';
 const BLOB_STORE = 'media_blobs';
 
 /**
@@ -72,9 +73,13 @@ export async function purgeAllLegacyMediaCaches(): Promise<void> {
   }
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     if (typeof window === 'undefined' || !window.indexedDB) {
+      dbPromise = null;
       reject(new Error('IndexedDB is not supported in this browser environment.'));
       return;
     }
@@ -90,14 +95,29 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(VIDEO_STORE)) {
         db.createObjectStore(VIDEO_STORE, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(PRIVATE_VIDEO_STORE)) {
+        db.createObjectStore(PRIVATE_VIDEO_STORE, { keyPath: 'id' });
+      }
       if (!db.objectStoreNames.contains(BLOB_STORE)) {
         db.createObjectStore(BLOB_STORE);
       }
     };
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error('Failed to open persistent storage'));
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onclose = () => { dbPromise = null; };
+      database.onversionchange = () => {
+        database.close();
+        dbPromise = null;
+      };
+      resolve(database);
+    };
+    request.onerror = () => {
+      dbPromise = null;
+      reject(request.error || new Error('Failed to open persistent storage'));
+    };
   });
+  return dbPromise;
 }
 
 /**
@@ -128,7 +148,7 @@ export async function getAllPersistentPhotos(): Promise<PhotoItem[]> {
       const req = store.getAll();
       req.onsuccess = () => {
         const raw = (req.result || []) as PhotoItem[];
-        resolve(raw.filter(isAuthenticUserPhoto));
+        resolve(raw.filter((p) => isAuthenticUserPhoto(p) && typeof p.imageUrl === 'string' && p.imageUrl.trim() !== ''));
       };
       req.onerror = () => resolve([]);
     });
@@ -299,4 +319,54 @@ export async function saveMultiplePersistentVideos(
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error || new Error('Failed to save multiple videos to IndexedDB'));
   });
+}
+
+export async function getAllPersistentPrivateVideos(): Promise<PrivateVideoItem[]> {
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(PRIVATE_VIDEO_STORE)) return [];
+    return new Promise((resolve) => {
+      const tx = db.transaction([PRIVATE_VIDEO_STORE], 'readonly');
+      const store = tx.objectStore(PRIVATE_VIDEO_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const raw = (req.result || []) as PrivateVideoItem[];
+        resolve(raw.filter((v) => v && v.id));
+      };
+      req.onerror = () => resolve([]);
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveMultiplePersistentPrivateVideos(videos: PrivateVideoItem[]): Promise<void> {
+  const valid = (videos || []).filter((v) => v && v.id).slice(0, 300);
+  if (valid.length === 0) return;
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(PRIVATE_VIDEO_STORE)) return;
+    return new Promise((resolve) => {
+      const tx = db.transaction([PRIVATE_VIDEO_STORE], 'readwrite');
+      const store = tx.objectStore(PRIVATE_VIDEO_STORE);
+      for (const pv of valid) {
+        store.put(pv);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {}
+}
+
+export async function deletePersistentPrivateVideo(id: string): Promise<void> {
+  try {
+    const db = await openDatabase();
+    if (!db.objectStoreNames.contains(PRIVATE_VIDEO_STORE)) return;
+    return new Promise((resolve) => {
+      const tx = db.transaction([PRIVATE_VIDEO_STORE], 'readwrite');
+      tx.objectStore(PRIVATE_VIDEO_STORE).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {}
 }

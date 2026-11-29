@@ -16,9 +16,11 @@ export const DEFAULT_SOCIAL_BAR_SCRIPT_URL =
   'https://bicea.org/14/093a72dbe61f55a96cba26f6e5414547';
 const DEFAULT_ADSTERRA_300X250_KEY = '7582598bfa55ed10e25bb7bba1896fab';
 
-// Adsterra Social Bar / Video Ad runs 10-15 seconds cleanly before auto-download
-const AD_WAIT_SECONDS = 15;
-const MIN_MANDATORY_AD_SECONDS = 10;
+// Non-video Social Bar / Display ads: 5s total auto-download with 3s skip unlock
+// Real Video ads (VAST / MP4): 5s skip unlock, auto-download when video completes
+const SOCIAL_BAR_WAIT_SECONDS = 5;
+const SOCIAL_BAR_SKIP_SECONDS = 3;
+const VIDEO_AD_SKIP_SECONDS = 5;
 
 const isDirectVideoFile = (url: string) =>
   /\.(mp4|webm|m4v|mov)(\?.*)?$/i.test(url.trim());
@@ -34,11 +36,10 @@ interface DownloadFullscreenAdModalProps {
 
 /**
  * Full-Screen Download Ad Modal:
- * Runs for 10-15 seconds before unlocking / auto-triggering download.
  * Priority:
  *  1. Native Android AdMob Interstitial (inside APK)
- *  2. Full-Screen Video Ad (VAST XML or direct MP4/WebM or Video Interstitial tag)
- *  3. Real Adsterra Social Bar + Live 300x250 Sponsored Ad (15s active timer, skip unlocks after 10s)
+ *  2. Full-Screen Video Ad (VAST XML or direct MP4/WebM, skip unlocks after 5s)
+ *  3. Real Adsterra Social Bar + Live 300x250 Sponsored Ad (5s active timer, skip unlocks after 3s)
  */
 export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps> = ({
   isOpen,
@@ -59,7 +60,7 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
   const [muted, setMuted] = useState(true);
   const [videoDuration, setVideoDuration] = useState(0);
   const [videoCurrentTime, setVideoCurrentTime] = useState(0);
-  const [countdown, setCountdown] = useState(AD_WAIT_SECONDS);
+  const [countdown, setCountdown] = useState(SOCIAL_BAR_WAIT_SECONDS);
   const [displayAdBlocked, setDisplayAdBlocked] = useState(false);
 
   const socialBarScriptUrl = useMemo(() => {
@@ -68,8 +69,18 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
   }, [bannerConfig?.webAdScriptUrl]);
 
   const activeBannerKey = useMemo(() => {
-    const cleaned = (bannerConfig?.adsterraBannerKey || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
-    return cleaned || DEFAULT_ADSTERRA_300X250_KEY;
+    const raw = (bannerConfig?.adsterraBannerKey || '').trim();
+    if (!raw) return DEFAULT_ADSTERRA_300X250_KEY;
+    if (raw.includes('<script')) {
+      const m = raw.match(/['"]?key['"]?\s*:\s*['"]([a-zA-Z0-9_-]{12,64})['"]/);
+      if (m?.[1]) return m[1];
+    }
+    if (/^https?:\/\//i.test(raw)) {
+      const m = raw.match(/\/([a-f0-9]{20,64})(?:[/?#]|$)/i);
+      return m?.[1] || DEFAULT_ADSTERRA_300X250_KEY;
+    }
+    const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '');
+    return /^[a-f0-9]{16,64}$/i.test(cleaned) ? cleaned : DEFAULT_ADSTERRA_300X250_KEY;
   }, [bannerConfig?.adsterraBannerKey]);
 
   const rawVideoTag = useMemo(() => {
@@ -169,10 +180,10 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
   const activateSocialBarFallback = () => {
     activateGlobalSocialBarScript();
     setStage('social_bar');
-    setCountdown(AD_WAIT_SECONDS);
+    setCountdown(SOCIAL_BAR_WAIT_SECONDS);
   };
 
-  // Resolve Full-Screen Video Ad first, otherwise activate 15s Social Bar + Sponsored Ad
+  // Resolve Full-Screen Video Ad first, otherwise activate 5s Social Bar + Sponsored Ad (3s skip)
   useEffect(() => {
     if (!isOpen) {
       completedRef.current = false;
@@ -183,7 +194,7 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
       setIframeSrcDoc('');
       setVideoDuration(0);
       setVideoCurrentTime(0);
-      setCountdown(AD_WAIT_SECONDS);
+      setCountdown(SOCIAL_BAR_WAIT_SECONDS);
       setDisplayAdBlocked(false);
       return;
     }
@@ -193,7 +204,7 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
     setVastCreative(null);
     setDirectVideoSrc('');
     setIframeSrcDoc('');
-    setCountdown(AD_WAIT_SECONDS);
+    setCountdown(SOCIAL_BAR_WAIT_SECONDS);
     setDisplayAdBlocked(false);
 
     let cancelled = false;
@@ -312,20 +323,19 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
   const isVideoPlayerStage = stage === 'video_vast' || stage === 'video_direct';
   const elapsedSeconds = isVideoPlayerStage
     ? Math.floor(videoCurrentTime)
-    : AD_WAIT_SECONDS - countdown;
+    : SOCIAL_BAR_WAIT_SECONDS - countdown;
+  const skipThreshold = isVideoPlayerStage ? VIDEO_AD_SKIP_SECONDS : SOCIAL_BAR_SKIP_SECONDS;
   const canSkipToDownload = isVideoPlayerStage
-    ? elapsedSeconds >= MIN_MANDATORY_AD_SECONDS || (videoDuration > 0 && videoCurrentTime >= videoDuration)
-    : countdown <= AD_WAIT_SECONDS - MIN_MANDATORY_AD_SECONDS;
+    ? elapsedSeconds >= skipThreshold || (videoDuration > 0 && videoCurrentTime >= videoDuration)
+    : elapsedSeconds >= skipThreshold;
 
-  const remainingToSkip = isVideoPlayerStage
-    ? Math.max(0, MIN_MANDATORY_AD_SECONDS - elapsedSeconds)
-    : Math.max(0, countdown - (AD_WAIT_SECONDS - MIN_MANDATORY_AD_SECONDS));
+  const remainingToSkip = Math.max(0, skipThreshold - elapsedSeconds);
 
   const progressPct = isVideoPlayerStage
     ? videoDuration > 0
       ? Math.min(100, Math.round((videoCurrentTime / videoDuration) * 100))
-      : Math.min(100, Math.round((elapsedSeconds / AD_WAIT_SECONDS) * 100))
-    : Math.min(100, Math.round(((AD_WAIT_SECONDS - countdown) / AD_WAIT_SECONDS) * 100));
+      : Math.min(100, Math.round((elapsedSeconds / 15) * 100))
+    : Math.min(100, Math.round((elapsedSeconds / SOCIAL_BAR_WAIT_SECONDS) * 100));
 
   return (
     <div
@@ -423,7 +433,7 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
               ভিডিও / Social Bar বিজ্ঞাপন লোড হচ্ছে...
             </p>
             <p className="text-[11px] text-[#9da4b8]">
-              ১০–১৫ সেকেন্ডের বিজ্ঞাপন শেষে সাথে সাথেই ডাউনলোড শুরু হবে
+              ৩–৫ সেকেন্ডের বিজ্ঞাপন শেষে সাথে সাথেই ডাউনলোড শুরু হবে
             </p>
           </div>
         )}
@@ -537,7 +547,10 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
             </div>
 
             <p className="text-[11px] text-[#9da4b8]">
-              &ldquo;<span className="text-white font-semibold">{mediaTitle}</span>&rdquo; — বিজ্ঞাপন শেষে সাথে সাথেই PNG ফাইল ডাউনলোড হবে
+              &ldquo;<span className="text-white font-semibold">{mediaTitle}</span>&rdquo; —{' '}
+              {mediaType === 'video'
+                ? 'বিজ্ঞাপন শেষে সাথে সাথেই ভিডিও ডাউনলোড হবে'
+                : 'বিজ্ঞাপন শেষে অরিজিনাল ছবি ডাউনলোড হবে'}
             </p>
           </div>
         )}

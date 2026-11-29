@@ -51,3 +51,36 @@ export const generateInitialLikes = (slotNumber: number = 1): number => {
   const seed = (slotVal * 83 + 127) % 451;
   return 120 + seed; // strictly 120 to 571
 };
+
+export const formatExactDateTime = (ms?: number): string => {
+  if (!ms || typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+    return '';
+  }
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    })
+      .format(new Date(ms))
+      .replace(/\b(am|pm)\b/gi, (m) => m.toUpperCase());
+  } catch {
+    return new Date(ms).toLocaleString();
+  }
+};
+
+export const formatActiveTime = (ms?: number): string => {
+  if (!ms || typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) {
+    return '';
+  }
+  const diffMs = Date.now() - ms;
+  if (diffMs < 5 * 60 * 1000) return 'এইমাত্র সক্রিয়';
+  if (diffMs < 60 * 60 * 1000) {
+    const mins = Math.max(1, Math.floor(diffMs / 60000));
+    return `${mins} মি. আগে`;
+  }
+  return formatExactDateTime(ms);
+};

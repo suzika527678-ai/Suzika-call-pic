@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Heart, Download, Share2, MessageSquare, ChevronLeft, ChevronRight, Send, Check, MessageCircle, Edit3, Trash2, Upload, Save, Sparkles, Lock, Award } from 'lucide-react';
+import { X, Heart, Download, Share2, MessageSquare, ChevronLeft, ChevronRight, Send, Check, MessageCircle, Edit3, Trash2, Upload, Save, Sparkles, Lock, Award, Loader2, Coins } from 'lucide-react';
 import { PhotoItem, UserProfile, CategoryType, AppBannerConfig } from '../types';
 import { soundFX } from '../utils/audio';
 import { AdBanner } from './AdBanner';
 import { BannerAd320x50 } from './BannerAd320x50';
-import { compressImageFile } from '../utils/imageCompressor';
+import { preparePhotoForUpload } from '../utils/imageCompressor';
 import { triggerPhotoDownloadWithWatermark, DEFAULT_PHOTO_WATERMARK_TEXT } from '../utils/downloadHelper';
 import { formatLikes } from '../utils/formatters';
 import { getPhotoFallbackUrl } from '../utils/mediaFallback';
@@ -23,7 +23,7 @@ const ALL_CATEGORIES: CategoryType[] = [
   'Call'
 ];
 
-import { isPhotoLocked } from '../utils/unlockStore';
+import { isPhotoLocked, isCoinLockedPhoto, getMediaCoinPrice } from '../utils/unlockStore';
 import { copyToClipboard } from '../utils/clipboard';
 
 interface PhotoLightboxProps {
@@ -40,6 +40,8 @@ interface PhotoLightboxProps {
   onDeletePhoto?: (photoId: string) => void;
   bannerConfig?: AppBannerConfig;
   onRequireLogin?: () => void;
+  onUnlockWithCoins?: (photo: PhotoItem) => Promise<boolean>;
+  onOpenCoinRecharge?: () => void;
   onRequestUnlockPhoto?: (photo: PhotoItem) => void;
   onRequestDownloadPhoto?: (photo: PhotoItem, onEarnedReward: () => void) => void;
 }
@@ -58,10 +60,16 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   onDeletePhoto,
   bannerConfig,
   onRequireLogin,
+  onUnlockWithCoins,
+  onOpenCoinRecharge,
   onRequestUnlockPhoto,
   onRequestDownloadPhoto,
 }) => {
-  const isLocked = photo ? isPhotoLocked(photo, bannerConfig) : false;
+  const isCoinLocked = photo ? isCoinLockedPhoto(photo, userProfile) : false;
+  const isLocked = photo ? isPhotoLocked(photo, bannerConfig, userProfile) : false;
+  const coinCost = getMediaCoinPrice(photo, bannerConfig);
+  const userCoins = userProfile?.coins || 0;
+  const [isUnlockingCoins, setIsUnlockingCoins] = useState(false);
   const [commentInput, setCommentInput] = useState('');
   const [copied, setCopied] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
@@ -70,6 +78,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const mediaContainerRef = useRef<HTMLDivElement | null>(null);
   const isDownloadingRef = useRef(false);
+  const [isDownloading, setIsDownloading] = useState(false);
 
   // Admin inline editing state
   const [isEditing, setIsEditing] = useState(false);
@@ -141,6 +150,12 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 
   const handleDownload = () => {
     soundFX.playPop();
+    if (isLocked) {
+      if (!isCoinLocked && onRequestUnlockPhoto) {
+        onRequestUnlockPhoto(photo);
+      }
+      return;
+    }
     if (bannerConfig?.enableAds === false || bannerConfig?.requireAdForDownloads === false || !onRequestDownloadPhoto) {
       executeDownload();
       return;
@@ -153,17 +168,22 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   const executeDownload = async () => {
     if (isDownloadingRef.current) return;
     isDownloadingRef.current = true;
+    setIsDownloading(true);
     try {
       soundFX.playSuccess();
-      const filename = `SUZIKA_${(photo.title || 'Photo').replace(/\s+/g, '_')}_Slot${photo.slotNumber}.png`;
+      const baseFilename = `SUZIKA_${(photo.title || 'Photo').replace(/\s+/g, '_')}_Slot${photo.slotNumber}`;
       const watermarkText = bannerConfig?.photoWatermarkText?.trim() || DEFAULT_PHOTO_WATERMARK_TEXT;
-      await triggerPhotoDownloadWithWatermark(photo.imageUrl, filename, watermarkText);
+      await triggerPhotoDownloadWithWatermark(photo.imageUrl, baseFilename, watermarkText, {
+        photoId: photo.id,
+        hasOriginalFile: photo.hasOriginalFile,
+      });
     } catch (err) {
       console.warn('Download error:', err);
     } finally {
+      setIsDownloading(false);
       setTimeout(() => {
         isDownloadingRef.current = false;
-      }, 2500);
+      }, 1500);
     }
   };
 
@@ -178,12 +198,6 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   const handleCommentSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!commentInput.trim()) return;
-
-    if (!userProfile?.isLoggedIn || !userProfile?.phone) {
-      soundFX.playPop();
-      if (onRequireLogin) onRequireLogin();
-      return;
-    }
 
     soundFX.playSuccess();
     onAddComment(photo.id, commentInput.trim());
@@ -266,31 +280,94 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 
               {/* Locked Overlay inside Lightbox */}
               {isLocked && (
-                <div className="absolute inset-0 bg-black/60 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center z-10 space-y-4">
+                <div className="absolute inset-0 bg-black/65 backdrop-blur-md flex flex-col items-center justify-center p-6 text-center z-10 space-y-4">
                   <div className="w-16 h-16 rounded-3xl bg-amber-500/20 border border-amber-500/40 text-amber-300 flex items-center justify-center shadow-2xl shadow-amber-500/20 animate-pulse">
-                    <Lock className="w-8 h-8 text-amber-400" />
+                    {isCoinLocked ? <Coins className="w-8 h-8 text-amber-400" /> : <Lock className="w-8 h-8 text-amber-400" />}
                   </div>
 
-                  <div className="space-y-1">
-                    <h3 className="text-lg font-bold text-white">
-                      {photo.category} প্রিমিয়াম ফটো লক করা আছে
-                    </h3>
-                    <p className="text-xs text-[#9da4b8] max-w-xs">
-                      পুরো ফুল এইচডি রেজোলিউশনে দেখতে ও ডাউনলোড করতে Google AdMob রিওয়ার্ডেড বিজ্ঞাপন দেখুন।
-                    </p>
-                  </div>
+                  {isCoinLocked ? (
+                    <>
+                      <div className="space-y-1">
+                        <h3 className="text-lg font-bold text-white">
+                          কয়েন লক ব্লার ফটো
+                        </h3>
+                        <p className="text-xs text-[#c8cde0] max-w-xs">
+                          পূর্ণ স্পষ্ট ও এইচডি ডাউনলোডের জন্য <span className="font-black text-amber-300">{coinCost} Coins</span> দিয়ে আনলক করুন।
+                        </p>
+                        <p className="text-[11px] font-bold text-[#9da4b8]">
+                          আপনার ব্যালেন্স: <span className="text-amber-300">{userCoins} Coins</span>
+                        </p>
+                      </div>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      soundFX.playPop();
-                      if (onRequestUnlockPhoto) onRequestUnlockPhoto(photo);
-                    }}
-                    className="px-5 py-3 rounded-2xl bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl shadow-amber-500/30 active:scale-95 transition-all flex items-center gap-2 border border-white/20"
-                  >
-                    <Award className="w-4 h-4 text-amber-200 fill-amber-200" />
-                    <span>Watch Ad to Unlock Photo</span>
-                  </button>
+                      {!userProfile?.phone && !userProfile?.isLoggedIn ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            soundFX.playPop();
+                            if (onRequireLogin) onRequireLogin();
+                          }}
+                          className="px-5 py-3 rounded-2xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl active:scale-95 transition-all"
+                        >
+                          আনলক করতে লগইন করুন
+                        </button>
+                      ) : userCoins >= coinCost ? (
+                        <button
+                          type="button"
+                          disabled={isUnlockingCoins}
+                          onClick={async () => {
+                            if (!photo || !onUnlockWithCoins) return;
+                            soundFX.playPop();
+                            setIsUnlockingCoins(true);
+                            try {
+                              await onUnlockWithCoins(photo);
+                              soundFX.playSuccess();
+                            } finally {
+                              setIsUnlockingCoins(false);
+                            }
+                          }}
+                          className="px-5 py-3 rounded-2xl bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl shadow-amber-500/30 active:scale-95 transition-all flex items-center gap-2 border border-white/20 disabled:opacity-60"
+                        >
+                          <Coins className="w-4 h-4 text-amber-200" />
+                          <span>{isUnlockingCoins ? 'আনলক হচ্ছে...' : `${coinCost} Coins দিয়ে আনলক করুন`}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            soundFX.playPop();
+                            if (onOpenCoinRecharge) onOpenCoinRecharge();
+                          }}
+                          className="px-5 py-3 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 hover:opacity-95 text-black text-xs font-extrabold shadow-xl active:scale-95 transition-all flex items-center gap-2"
+                        >
+                          <Coins className="w-4 h-4" />
+                          <span>কয়েন রিচার্জ করুন (Buy Coins)</span>
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="space-y-1">
+                        <h3 className="text-lg font-bold text-white">
+                          {photo.category} প্রিমিয়াম ফটো লক করা আছে
+                        </h3>
+                        <p className="text-xs text-[#9da4b8] max-w-xs">
+                          পুরো ফুল এইচডি রেজোলিউশনে দেখতে ও ডাউনলোড করতে Google AdMob রিওয়ার্ডেড বিজ্ঞাপন দেখুন।
+                        </p>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          if (onRequestUnlockPhoto) onRequestUnlockPhoto(photo);
+                        }}
+                        className="px-5 py-3 rounded-2xl bg-gradient-to-r from-amber-500 via-[#ff35bb] to-[#8b4dff] hover:opacity-95 text-white text-xs font-extrabold shadow-xl shadow-amber-500/30 active:scale-95 transition-all flex items-center gap-2 border border-white/20"
+                      >
+                        <Award className="w-4 h-4 text-amber-200 fill-amber-200" />
+                        <span>Watch Ad to Unlock Photo</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -343,12 +420,6 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
           <div className="grid grid-cols-3 gap-2 py-3 border-b border-[#252a3d]">
             <button
               onClick={() => {
-                if (!userProfile?.isLoggedIn || !userProfile?.phone) {
-                  soundFX.playPop();
-                  if (onRequireLogin) onRequireLogin();
-                  else onToggleLike(photo.id);
-                  return;
-                }
                 soundFX.playHeart();
                 onToggleLike(photo.id);
               }}
@@ -364,11 +435,16 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 
             <button
               onClick={handleDownload}
-              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-gradient-to-r from-[#1c233c] to-[#14182b] hover:border-[#ff35bb]/60 text-white border border-[#ff35bb]/30 text-xs font-bold transition-all shadow-md active:scale-95"
-              title="ভিডিও বিজ্ঞাপন দেখে HD ছবি ডাউনলোড করুন (Watch Ad & Download)"
+              disabled={isDownloading}
+              className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-gradient-to-r from-[#1c233c] to-[#14182b] hover:border-[#ff35bb]/60 text-white border border-[#ff35bb]/30 text-xs font-bold transition-all shadow-md active:scale-95 disabled:opacity-65"
+              title="অরিজিনাল সাইজে ওয়াটারমার্কসহ ছবি ডাউনলোড করুন"
             >
-              <Download className="w-4 h-4 text-[#ff35bb]" />
-              <span>ডাউনলোড (Save)</span>
+              {isDownloading ? (
+                <Loader2 className="w-4 h-4 text-[#ff35bb] animate-spin" />
+              ) : (
+                <Download className="w-4 h-4 text-[#ff35bb]" />
+              )}
+              <span>{isDownloading ? 'ডাউনলোড...' : 'ডাউনলোড (Save)'}</span>
             </button>
 
             <button
@@ -469,39 +545,23 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
             {/* Ad Banner inside sidebar */}
             <AdBanner slotName={`lightbox-${photo.id}`} format="compact" config={bannerConfig} />
 
-            {/* Comment Form or Login Requirement Prompt */}
-            {!userProfile?.isLoggedIn ? (
-              <div className="mt-2 p-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb]/15 via-[#8b4dff]/15 to-[#00d2ff]/15 border border-[#ff35bb]/30 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-white/90">কমেন্ট ও লাইক দিতে লগইন করুন</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    soundFX.playPop();
-                    if (onRequireLogin) onRequireLogin();
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold shadow hover:opacity-95 active:scale-95 transition-all shrink-0"
-                >
-                  লগইন করুন
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleCommentSubmit} className="mt-2 pt-2 border-t border-[#252a3d] flex gap-1.5">
-                <input
-                  type="text"
-                  value={commentInput}
-                  onChange={(e) => setCommentInput(e.target.value)}
-                  placeholder={`Comment as ${userProfile.name}...`}
-                  className="flex-1 bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white placeholder-[#9da4b8]/60 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={!commentInput.trim()}
-                  className="px-3 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white flex items-center justify-center disabled:opacity-40 hover:opacity-90 transition-opacity"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                </button>
-              </form>
-            )}
+            {/* Comment Form */}
+            <form onSubmit={handleCommentSubmit} className="mt-2 pt-2 border-t border-[#252a3d] flex gap-1.5">
+              <input
+                type="text"
+                value={commentInput}
+                onChange={(e) => setCommentInput(e.target.value)}
+                placeholder={`Comment as ${userProfile?.name?.trim() || 'Guest'}...`}
+                className="flex-1 bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white placeholder-[#9da4b8]/60 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!commentInput.trim()}
+                className="px-3 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white flex items-center justify-center disabled:opacity-40 hover:opacity-90 transition-opacity"
+              >
+                <Send className="w-3.5 h-3.5" />
+              </button>
+            </form>
 
             {/* 3. Bottom 320x50 Banner Ad (bottom of comments / info panel) */}
             <BannerAd320x50 placement="lightbox-bottom" className="mt-3 mb-0" />
@@ -570,14 +630,22 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
                     className="hidden"
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
-                      if (!file) return;
+                      if (!file || !editForm) return;
                       setEditErrorMsg('');
                       try {
-                        const compressed = await compressImageFile(file);
-                        setEditForm({ ...editForm, imageUrl: compressed });
+                        const prepared = await preparePhotoForUpload(editForm.id, file);
+                        setEditForm({
+                          ...editForm,
+                          imageUrl: prepared.imageUrl,
+                          hasOriginalFile: prepared.hasOriginalFile,
+                          originalWidth: prepared.originalWidth,
+                          originalHeight: prepared.originalHeight,
+                          originalSizeBytes: prepared.originalSizeBytes,
+                          originalMimeType: prepared.originalMimeType,
+                        });
                         soundFX.playSuccess();
                       } catch {
-                        setEditErrorMsg('ছবি কম্প্রেস করা যায়নি। অনুগ্রহ করে ফাইল চেক করুন।');
+                        setEditErrorMsg('ছবি প্রসেস করা যায়নি। অনুগ্রহ করে ফাইল চেক করুন।');
                       }
                     }}
                   />

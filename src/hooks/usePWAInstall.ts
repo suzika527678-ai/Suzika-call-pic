@@ -100,21 +100,147 @@ export function usePWAInstall() {
   };
 }
 
+async function probeLiveConnectivity(timeoutMs = 2500): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') return true;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(`/manifest.webmanifest?netcheck=${Date.now()}`, {
+      method: 'HEAD',
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    return res.ok || res.status < 500;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== null) window.clearTimeout(timer);
+  }
+}
+
 export function useOnlineStatus() {
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true
-  );
+  // Start optimistic so mobile WebViews / flaky navigator.onLine never flicker false offline UI on boot
+  const [isOnline, setIsOnline] = useState<boolean>(true);
 
   useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
+    let active = true;
+    let offlinePollTimer: number | null = null;
+    let verifyInFlight = false;
+
+    const clearOfflinePoll = () => {
+      if (offlinePollTimer !== null) {
+        window.clearInterval(offlinePollTimer);
+        offlinePollTimer = null;
+      }
+    };
+
+    const markConfirmedOnline = (wasOffline: boolean) => {
+      clearOfflinePoll();
+      setIsOnline(true);
+      if (wasOffline) {
+        window.dispatchEvent(new Event('suzika-force-live-sync'));
+      }
+    };
+
+    const verifyOfflineState = async () => {
+      if (!active || verifyInFlight) return;
+      verifyInFlight = true;
+      try {
+        const reachable = await probeLiveConnectivity(2500);
+        if (!active) return;
+        if (reachable) {
+          setIsOnline((prev) => {
+            if (!prev) {
+              window.dispatchEvent(new Event('suzika-force-live-sync'));
+            }
+            return true;
+          });
+          clearOfflinePoll();
+          return;
+        }
+        // Double-check after a short pause to avoid transient Wi-Fi/cellular handoff flickers
+        await new Promise((r) => setTimeout(r, 800));
+        if (!active) return;
+        const stillUnreachable = !(await probeLiveConnectivity(2500));
+        if (!active) return;
+        if (stillUnreachable) {
+          setIsOnline(false);
+          if (offlinePollTimer === null) {
+            offlinePollTimer = window.setInterval(async () => {
+              const backOnline = await probeLiveConnectivity(2500);
+              if (!active) return;
+              if (backOnline) {
+                markConfirmedOnline(true);
+              }
+            }, 8000);
+          }
+        }
+      } finally {
+        verifyInFlight = false;
+      }
+    };
+
+    const handleOnline = () => {
+      setIsOnline((prev) => {
+        if (!prev) {
+          window.dispatchEvent(new Event('suzika-force-live-sync'));
+        }
+        return true;
+      });
+      clearOfflinePoll();
+    };
+
+    const handleOffline = () => {
+      verifyOfflineState();
+    };
+
+    const handleNetworkAlive = () => {
+      setIsOnline((prev) => {
+        if (!prev) {
+          clearOfflinePoll();
+          return true;
+        }
+        return prev;
+      });
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          verifyOfflineState();
+        } else {
+          probeLiveConnectivity(2500).then((ok) => {
+            if (!active) return;
+            if (ok) {
+              setIsOnline((prev) => {
+                if (!prev) {
+                  clearOfflinePoll();
+                  window.dispatchEvent(new Event('suzika-force-live-sync'));
+                }
+                return true;
+              });
+            }
+          });
+        }
+      }
+    };
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      verifyOfflineState();
+    }
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('suzika-network-alive', handleNetworkAlive);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
+      active = false;
+      clearOfflinePoll();
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('suzika-network-alive', handleNetworkAlive);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, []);
 

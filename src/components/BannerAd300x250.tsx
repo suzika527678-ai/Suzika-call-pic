@@ -29,6 +29,27 @@ const buildIsolatedAdHtml = (instanceId: string) => `<!doctype html>
   </head>
   <body>
     <script type="text/javascript">
+      (function () {
+        var settled = false;
+        function notifyBlocked() {
+          if (settled) return;
+          settled = true;
+          try { window.parent.postMessage({ type: 'suzika-bicea-ad-blocked', id: '${instanceId}' }, '*'); } catch (e) {}
+        }
+        window.__suzikaBiceaErr = notifyBlocked;
+        setTimeout(function () {
+          if (settled) return;
+          var els = document.querySelectorAll('iframe, img, a, ins, video');
+          for (var i = 0; i < els.length; i++) {
+            var r = els[i].getBoundingClientRect();
+            if (r.width >= 40 && r.height >= 20) {
+              settled = true;
+              return;
+            }
+          }
+          notifyBlocked();
+        }, 4200);
+      })();
       window.atOptions = {
         'key': '${AD_KEY}',
         'format': 'iframe',
@@ -40,7 +61,7 @@ const buildIsolatedAdHtml = (instanceId: string) => `<!doctype html>
     <script
       type="text/javascript"
       src="${AD_SCRIPT_SRC}"
-      onerror="try{window.parent.postMessage({type:'suzika-bicea-ad-blocked',id:'${instanceId}'},'*')}catch(e){}"
+      onerror="window.__suzikaBiceaErr && window.__suzikaBiceaErr()"
     ></script>
   </body>
 </html>`;

@@ -7,6 +7,14 @@ export type PrivateGalleryName =
   | 'Desi Hot'
   | 'Secret Room';
 
+export interface LinkPreviewVariant {
+  id: string;
+  imageUrl: string;
+  title: string;
+  description: string;
+  createdAtMs: number;
+}
+
 export interface AppBannerConfig {
   heroTitle: string;
   heroHighlight: string;
@@ -23,6 +31,10 @@ export interface AppBannerConfig {
   adDurationSeconds?: number;
   adSkipAfterSeconds?: number;
   customShareUrl?: string;
+  linkPreviewImageUrl?: string;
+  linkPreviewTitle?: string;
+  linkPreviewDescription?: string;
+  linkPreviewUpdatedAt?: number;
   mobileAppInstallUrl?: string;
   mobileAppVersion?: string;
   showInstallPopup?: boolean;
@@ -91,6 +103,7 @@ export interface AppBannerConfig {
   googleAdSlotRewarded?: string;
   googleAdmobAppId?: string;
   adMode?: 'all' | 'google_adsense' | 'sponsors';
+  updatedAtMs?: number;
 }
 
 export type CategoryType = 
@@ -141,12 +154,20 @@ export interface PhotoItem {
   likes: number;
   isLiked?: boolean;
   isLocked?: boolean;
+  blurMode?: 'none' | 'blur' | 'coin';
+  coinPrice?: number;
   tags: string[];
   slotNumber: number;
   resolution?: string;
+  hasOriginalFile?: boolean;
+  originalWidth?: number;
+  originalHeight?: number;
+  originalSizeBytes?: number;
+  originalMimeType?: string;
   comments: PhotoComment[];
   createdAt: string;
   createdAtMs?: number;
+  updatedAtMs?: number;
 }
 
 export interface VideoItem {
@@ -161,12 +182,15 @@ export interface VideoItem {
   likes: number;
   isLiked?: boolean;
   isLocked?: boolean;
+  blurMode?: 'none' | 'blur' | 'coin';
+  coinPrice?: number;
   isPrivatePhoneVideo?: boolean;
   author: string;
   slotNumber: number;
   tags: string[];
   createdAt: string;
   createdAtMs?: number;
+  updatedAtMs?: number;
   isLocalIndexedDB?: boolean;
   isCloudChunked?: boolean;
   cloudChunkCount?: number;
@@ -229,6 +253,8 @@ export interface UserAccount {
   avatarText: string;
   joinedDate: string;
   createdAtMs: number;
+  isActive?: boolean;
+  lastActiveAtMs?: number;
   likedPhotoIds?: string[];
   likedVideoIds?: string[];
   coins?: number;
@@ -276,6 +302,7 @@ export interface CoinRechargeRequest {
   amountBdt: number;
   senderNumber?: string;
   trxId: string;
+  screenshotUrl?: string;
   targetNumber: string;
   status: 'pending' | 'approved' | 'rejected';
   createdAt: string;

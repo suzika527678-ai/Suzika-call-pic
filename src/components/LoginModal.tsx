@@ -11,6 +11,7 @@ interface LoginModalProps {
   initialPhone?: string;
   initialAvatarUrl?: string;
   isEditing?: boolean;
+  reasonText?: string | null;
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -21,6 +22,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   initialPhone = '',
   initialAvatarUrl = '',
   isEditing = false,
+  reasonText = null,
 }) => {
   const [name, setName] = useState(initialName);
   const [phone, setPhone] = useState(initialPhone);
@@ -110,6 +112,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="mt-4 space-y-3.5 relative z-10">
+          {reasonText && !isEditing && (
+            <div className="p-2.5 rounded-xl bg-[#ff35bb]/15 border border-[#ff35bb]/35 text-[11px] font-semibold text-[#ffd6f2] leading-snug">
+              🔒 {reasonText}
+            </div>
+          )}
           {error && (
             <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/30 flex items-center gap-2 text-xs text-red-300">
               <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />

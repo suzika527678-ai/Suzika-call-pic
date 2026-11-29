@@ -1,11 +1,11 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Flame, Lock, Unlock, Coins, Play, Clock, ShieldCheck, Sparkles, PlusCircle } from 'lucide-react';
 import { AppBannerConfig, CoinRechargeRequest, PrivateGalleryName, PrivateVideoItem, UserProfile } from '../types';
 import { PRIVATE_GALLERIES } from '../data/initialData';
 import { soundFX } from '../utils/audio';
 import { BannerAd320x50 } from '../components/BannerAd320x50';
 import { BannerAd300x250 } from '../components/BannerAd300x250';
-import { sortMediaNewestFirst } from '../utils/cloudMediaStore';
+import { sortMediaNewestFirst, prefetchVideoSource } from '../utils/cloudMediaStore';
 
 interface PrivateGalleryViewProps {
   privateVideos: PrivateVideoItem[];
@@ -39,15 +39,46 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
   const unlockedIds = userProfile.unlockedPrivateVideoIds || [];
   const userCoins = userProfile.coins || 0;
   const pendingCount = userRequests.filter((r) => r.status === 'pending').length;
+  const usedPreviewSet = useMemo(() => {
+    try {
+      const raw = localStorage.getItem('suzika_private_2s_used_v1');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return new Set<string>(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return new Set<string>();
+    }
+  }, [privateVideos.length]);
 
-  const filteredVideos = [...privateVideos]
-    .filter(
-      (v) =>
-        selectedGallery === 'All' ||
-        v.gallery === selectedGallery ||
-        (Array.isArray(v.galleries) && v.galleries.includes(selectedGallery))
-    )
-    .sort(sortMediaNewestFirst);
+  const filteredVideos = useMemo(
+    () =>
+      [...privateVideos]
+        .filter(
+          (v) =>
+            selectedGallery === 'All' ||
+            v.gallery === selectedGallery ||
+            (Array.isArray(v.galleries) && v.galleries.includes(selectedGallery))
+        )
+        .sort(sortMediaNewestFirst),
+    [privateVideos, selectedGallery]
+  );
+
+  // Pre-warm PrivateVideoModal chunk + Chunk 0/MOOV atom for top 4 visible videos so 1-click playback starts instantly
+  React.useEffect(() => {
+    import('../components/PrivateVideoModal').catch(() => {});
+    if (filteredVideos.length === 0) return;
+    const timer = window.setTimeout(() => {
+      let warmed = 0;
+      for (const vid of filteredVideos) {
+        if (warmed >= 4) break;
+        const unlocked = isAdmin || unlockedIds.includes(vid.id);
+        if (unlocked || !usedPreviewSet.has(vid.id)) {
+          prefetchVideoSource(vid, { lightweightOnly: true });
+          warmed++;
+        }
+      }
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [filteredVideos, isAdmin, unlockedIds, usedPreviewSet]);
 
   return (
     <div className="w-full max-w-full min-w-0 space-y-4 pb-24 animate-in fade-in duration-300">
@@ -205,12 +236,16 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
       ) : (
         <>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-4 w-full max-w-3xl mx-auto">
-          {filteredVideos.slice(0, visibleCount).map((video) => {
+          {filteredVideos.slice(0, visibleCount).map((video, index) => {
             const isUnlocked = isAdmin || unlockedIds.includes(video.id);
+
+            const canPrefetch = isUnlocked || !usedPreviewSet.has(video.id);
 
             return (
               <div
                 key={video.id}
+                onMouseEnter={() => { if (canPrefetch) prefetchVideoSource(video); }}
+                onPointerDown={() => { if (canPrefetch) prefetchVideoSource(video); }}
                 onClick={() => {
                   soundFX.playPop();
                   onSelectVideo(video);
@@ -232,10 +267,11 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
                   <img
                     src={video.thumbnailUrl}
                     alt={video.title}
-                    loading="lazy"
+                    loading={index < 6 ? 'eager' : 'lazy'}
+                    fetchPriority={index < 4 ? 'high' : 'auto'}
                     decoding="async"
                     className={`absolute inset-0 w-full h-full object-cover object-center transition-all duration-300 ${
-                      isUnlocked ? 'group-hover:scale-105' : 'blur-xl scale-125 opacity-65'
+                      isUnlocked ? 'group-hover:scale-105' : 'blur-md scale-105 opacity-65'
                     }`}
                   />
                 ) : null}
@@ -245,7 +281,7 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
 
                 {/* Top Badges: Gallery + Coin Cost */}
                 <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-1 z-10">
-                  <span className="px-2 py-0.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[9px] font-bold text-[#ff8ce4] truncate">
+                  <span className="px-2 py-0.5 rounded-full bg-black/75 border border-white/15 text-[9px] font-bold text-[#ff8ce4] truncate">
                     {video.gallery}
                   </span>
 
@@ -262,24 +298,38 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
                   )}
                 </div>
 
-                {/* Center Lock / Free 2s Preview CTA */}
+                {/* Center Play / Lock CTA */}
                 <div className="absolute inset-0 flex flex-col items-center justify-center p-3 text-center z-10 space-y-2">
-                  <div
-                    className={`w-12 h-12 rounded-2xl flex items-center justify-center border shadow-xl ${
-                      isUnlocked
-                        ? 'bg-emerald-500/25 border-emerald-400/60 text-white'
-                        : 'bg-black/65 border-[#ff35bb]/60 text-amber-300 backdrop-blur-md'
-                    }`}
-                  >
-                    {isUnlocked ? <Play className="w-5 h-5 fill-white ml-0.5" /> : <Lock className="w-5 h-5" />}
-                  </div>
+                  {(() => {
+                    const previewUsed = usedPreviewSet.has(video.id);
+                    const canPlayOneClick = isUnlocked || !previewUsed;
+                    return (
+                      <>
+                        <div
+                          className={`w-12 h-12 rounded-2xl flex items-center justify-center border shadow-xl transition-transform group-hover:scale-110 ${
+                            isUnlocked
+                              ? 'bg-emerald-500/30 border-emerald-400/70 text-white shadow-emerald-500/30'
+                              : canPlayOneClick
+                              ? 'bg-gradient-to-tr from-[#ff2e63]/85 to-[#ff7b00]/85 border-white/40 text-white shadow-[#ff2e63]/40'
+                              : 'bg-black/75 border-[#ff35bb]/60 text-amber-300'
+                          }`}
+                        >
+                          {canPlayOneClick ? (
+                            <Play className="w-5 h-5 fill-white ml-0.5" />
+                          ) : (
+                            <Lock className="w-5 h-5" />
+                          )}
+                        </div>
 
-                  {!isUnlocked && (
-                    <span className="px-2.5 py-1 rounded-full bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-[10px] font-extrabold shadow-lg flex items-center gap-1">
-                      <Clock className="w-3 h-3" />
-                      <span>2s ফ্রি দেখুন</span>
-                    </span>
-                  )}
+                        {!isUnlocked && (
+                          <span className="px-2.5 py-1 rounded-full bg-gradient-to-r from-[#ff2e63] via-[#ff35bb] to-[#8b4dff] text-white text-[10px] font-extrabold shadow-lg flex items-center gap-1">
+                            <Clock className="w-3 h-3" />
+                            <span>{previewUsed ? `আনলক (${video.coinPrice} Coins)` : '১ ক্লিকে প্লে (2s ফ্রি)'}</span>
+                          </span>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Bottom Title & Duration */}
