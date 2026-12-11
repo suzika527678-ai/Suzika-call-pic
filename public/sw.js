@@ -1,7 +1,7 @@
-const CACHE_NAME = 'suzika-pwa-v32';
+const CACHE_NAME = 'suzika-pwa-v46';
 const FIRESTORE_REST_BASE = 'https://firestore.googleapis.com/v1/projects/suzika-call-pic/databases/(default)/documents';
 const CHUNK_RAW_BYTES = 680 * 1024;
-const MAX_SW_CACHED_CHUNKS = 80; // ~54 MB LRU RAM cache inside Service Worker
+const MAX_SW_CACHED_CHUNKS = 180; // ~122 MB LRU RAM cache inside Service Worker
 
 const APP_SHELL_URLS = [
   '/',
@@ -15,38 +15,114 @@ const APP_SHELL_URLS = [
   '/pwa-512x512.png?v=5',
   '/pwa-maskable-512x512.png?v=5',
   '/apple-touch-icon.png?v=5',
-  '/link-preview-v4.jpg',
+  '/link-preview-v5.jpg',
+  '/link-preview-imo.jpg',
 ];
 
-let swBackendCheckPromise = null;
+let swConfirmedBackend = null; // true | false | null
+let swBackendProbeInFlight = null;
+
 function hasExpressBackend() {
-  if (swBackendCheckPromise) return swBackendCheckPromise;
+  if (swConfirmedBackend !== null) return Promise.resolve(swConfirmedBackend);
   const host = (self.location && self.location.hostname) || '';
   if (host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) {
-    swBackendCheckPromise = Promise.resolve(false);
-    return swBackendCheckPromise;
+    swConfirmedBackend = false;
+    return Promise.resolve(false);
   }
-  swBackendCheckPromise = (async () => {
+  if (swBackendProbeInFlight) return swBackendProbeInFlight;
+  swBackendProbeInFlight = (async () => {
     try {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? setTimeout(() => controller.abort(), 900) : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 2200) : null;
       try {
         const res = await fetch('/api/health', { cache: 'no-store', signal: controller?.signal });
         const ct = (res.headers.get('content-type') || '').toLowerCase();
-        return res.ok && ct.includes('application/json');
+        if (res.ok && ct.includes('application/json')) {
+          swConfirmedBackend = true;
+          return true;
+        }
+        if (res.status === 404 || ct.includes('text/html')) {
+          swConfirmedBackend = false;
+          return false;
+        }
+        return false;
       } finally {
         if (timer) clearTimeout(timer);
       }
     } catch {
+      // Do NOT lock swConfirmedBackend = false on transient timeout; allow future re-probe
       return false;
+    } finally {
+      swBackendProbeInFlight = null;
     }
   })();
-  return swBackendCheckPromise;
+  return swBackendProbeInFlight;
 }
 
 const swManifestCache = new Map();
 const swChunkCache = new Map();
 const swInFlightChunks = new Map();
+const swWarmingVideos = new Set();
+
+function swHasEarlyMoovAtom(bytes) {
+  if (!bytes || bytes.length < 16) return false;
+  let off = 0;
+  let boxes = 0;
+  while (off + 8 <= bytes.length && boxes < 6) {
+    const size =
+      ((bytes[off] << 24) >>> 0) +
+      (bytes[off + 1] << 16) +
+      (bytes[off + 2] << 8) +
+      bytes[off + 3];
+    const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+    if (type === 'moov') return true;
+    if (type === 'mdat' || size < 8) return false;
+    off += size;
+    boxes++;
+  }
+  return false;
+}
+
+function swWarmInitialChunks(videoId, totalChunks) {
+  if (!videoId || totalChunks <= 0) return;
+  swGetChunk(videoId, 0)
+    .then((chunk0) => {
+      if (totalChunks > 1 && !swHasEarlyMoovAtom(chunk0)) {
+        swGetChunk(videoId, totalChunks - 1).catch(() => {});
+        if (totalChunks > 2) {
+          swGetChunk(videoId, totalChunks - 2).catch(() => {});
+        }
+      }
+    })
+    .catch(() => {});
+}
+
+async function swWarmVideoProgressively(videoId, totalChunks, priorityStart = 0) {
+  if (!videoId || totalChunks <= 0 || swWarmingVideos.has(videoId)) return;
+  swWarmingVideos.add(videoId);
+  try {
+    const queue = [];
+    const safeStart = Math.max(0, Math.min(totalChunks - 1, priorityStart));
+    for (let i = safeStart; i < totalChunks; i++) queue.push(i);
+    for (let i = 0; i < safeStart; i++) queue.push(i);
+
+    let cursor = 0;
+    const workers = Math.min(2, queue.length);
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        while (cursor < queue.length) {
+          const idx = queue[cursor++];
+          const key = `${videoId}_c_${idx}`;
+          if (!swChunkCache.has(key)) {
+            await swGetChunk(videoId, idx).catch(() => null);
+          }
+        }
+      })
+    );
+  } finally {
+    swWarmingVideos.delete(videoId);
+  }
+}
 
 function swDecodeBase64(b64) {
   if (typeof Uint8Array.fromBase64 === 'function') {
@@ -144,7 +220,20 @@ async function handleSwVideoStream(request, pathname) {
   const videoId = parseStreamVideoId(pathname);
   if (!videoId) return new Response('Not found', { status: 404 });
 
-  const manifest = await swGetManifest(videoId);
+  const rangeHeader = request.headers.get('range');
+  let peekStart = 0;
+  if (rangeHeader) {
+    const parsedPeek = parseInt(rangeHeader.replace(/bytes=/, '').split('-')[0], 10);
+    if (!Number.isNaN(parsedPeek) && parsedPeek >= 0) {
+      peekStart = parsedPeek;
+    }
+  }
+
+  const [manifest, preloadedChunk0] = await Promise.all([
+    swGetManifest(videoId),
+    request.method !== 'HEAD' && peekStart === 0 ? swGetChunk(videoId, 0).catch(() => null) : Promise.resolve(null),
+  ]);
+
   if (!manifest || manifest.totalChunks <= 0 || manifest.sizeBytes <= 0) {
     return new Response('Video stream not found', { status: 404 });
   }
@@ -153,8 +242,7 @@ async function handleSwVideoStream(request, pathname) {
   const totalChunks = manifest.totalChunks;
 
   if (request.method === 'HEAD') {
-    swGetChunk(videoId, 0).catch(() => {});
-    if (totalChunks > 1) swGetChunk(videoId, totalChunks - 1).catch(() => {});
+    swWarmInitialChunks(videoId, totalChunks);
     return new Response(null, {
       status: 200,
       headers: {
@@ -169,7 +257,6 @@ async function handleSwVideoStream(request, pathname) {
   let start = 0;
   let safeEnd = fileSize - 1;
   let isRange = false;
-  const rangeHeader = request.headers.get('range');
 
   if (rangeHeader) {
     const parts = rangeHeader.replace(/bytes=/, '').split('-');
@@ -177,8 +264,9 @@ async function handleSwVideoStream(request, pathname) {
     if (!Number.isNaN(parsedStart) && parsedStart >= 0 && parsedStart < fileSize) {
       start = parsedStart;
       const parsedEnd = parts[1] ? parseInt(parts[1], 10) : NaN;
-      // Cap open-ended Range responses to 2 chunks (~1.36 MB) so Chrome starts playing after 1-2 chunks
-      const maxOpenEnd = Math.min(fileSize - 1, start + CHUNK_RAW_BYTES * 2 - 1);
+      // Smooth 6-chunk (~4.1 MB) streaming window avoids mid-playback range reconnect stalls
+      const openChunks = 6;
+      const maxOpenEnd = Math.min(fileSize - 1, start + CHUNK_RAW_BYTES * openChunks - 1);
       safeEnd = !Number.isNaN(parsedEnd) ? Math.min(parsedEnd, fileSize - 1) : maxOpenEnd;
       isRange = true;
     } else if (!Number.isNaN(parsedStart) && parsedStart >= fileSize) {
@@ -192,13 +280,24 @@ async function handleSwVideoStream(request, pathname) {
   const startChunk = Math.floor(start / CHUNK_RAW_BYTES);
   const endChunk = Math.floor(safeEnd / CHUNK_RAW_BYTES);
 
-  // Start prefetching chunks in this window + 2 chunks ahead + tail MOOV chunk concurrently
-  const lookaheadEnd = Math.min(totalChunks - 1, endChunk + 2);
-  for (let i = startChunk; i <= lookaheadEnd; i++) {
+  // Only warm tail MOOV chunks when chunk 0 doesn't already start with ftyp+moov
+  if (start === 0 && totalChunks > 1 && !swHasEarlyMoovAtom(preloadedChunk0)) {
+    swGetChunk(videoId, totalChunks - 1).catch(() => {});
+    if (totalChunks > 2) {
+      swGetChunk(videoId, totalChunks - 2).catch(() => {});
+    }
+  }
+  const aheadDelta = 2;
+  for (let i = startChunk + 1; i <= Math.min(totalChunks - 1, startChunk + aheadDelta); i++) {
     swGetChunk(videoId, i).catch(() => {});
   }
-  if (start === 0 && totalChunks > 1) {
-    swGetChunk(videoId, totalChunks - 1).catch(() => {});
+  // Defer gentle progressive background warming until after startup frames flow
+  if (totalChunks > 3) {
+    setTimeout(() => {
+      if (!cancelled) {
+        swWarmVideoProgressively(videoId, totalChunks, endChunk + 1).catch(() => {});
+      }
+    }, start === 0 ? 4000 : 1200);
   }
 
   let currentIdx = startChunk;
@@ -209,7 +308,11 @@ async function handleSwVideoStream(request, pathname) {
       while (currentIdx <= endChunk) {
         if (cancelled) return;
         const idx = currentIdx++;
-        const chunkBytes = await swGetChunk(videoId, idx);
+        const slidingAhead = idx + aheadDelta;
+        if (slidingAhead < totalChunks) {
+          swGetChunk(videoId, slidingAhead).catch(() => {});
+        }
+        const chunkBytes = idx === 0 && preloadedChunk0 ? preloadedChunk0 : await swGetChunk(videoId, idx);
         if (cancelled) return;
         if (!chunkBytes) {
           controller.error(new Error('Missing video chunk'));
@@ -324,8 +427,12 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // On static Firebase Hosting (no Express backend), handle progressive HTTP Range video streaming & prefetch directly in SW
+  // On static Firebase Hosting (no Express backend), handle progressive HTTP Range video streaming & prefetch directly in SW.
+  // When Express backend is confirmed, bypass SW synchronously so <video> uses native HTTP/2 Range streaming directly!
   if (url.pathname.startsWith('/api/video-stream/') || url.pathname.startsWith('/api/video-prefetch/')) {
+    if (swConfirmedBackend === true) {
+      return;
+    }
     event.respondWith(
       (async () => {
         const hasBackend = await hasExpressBackend();
@@ -334,12 +441,15 @@ self.addEventListener('fetch', (event) => {
         }
         if (url.pathname.startsWith('/api/video-prefetch/')) {
           const videoId = parseStreamVideoId(url.pathname);
+          const wantFull = url.searchParams.get('full') === '1';
           if (videoId) {
             swGetManifest(videoId)
               .then((m) => {
                 if (!m) return;
-                swGetChunk(videoId, 0).catch(() => {});
-                if (m.totalChunks > 1) swGetChunk(videoId, m.totalChunks - 1).catch(() => {});
+                swWarmInitialChunks(videoId, m.totalChunks);
+                if (wantFull && m.totalChunks > 3) {
+                  swWarmVideoProgressively(videoId, m.totalChunks, 3).catch(() => {});
+                }
               })
               .catch(() => {});
           }
@@ -354,9 +464,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Never cache or intercept API calls, SSE streams, uploaded media, APK binaries, or range requests
+  // Never cache or intercept API calls, admin pages, SSE streams, uploaded media, APK binaries, or range requests
   if (
     request.headers.has('range') ||
+    url.searchParams.get('tab') === 'admin' ||
+    url.pathname.includes('/admin') ||
     url.pathname.startsWith('/api/') ||
     url.pathname.startsWith('/uploads/') ||
     url.pathname.startsWith('/apk/') ||

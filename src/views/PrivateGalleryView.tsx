@@ -5,7 +5,14 @@ import { PRIVATE_GALLERIES } from '../data/initialData';
 import { soundFX } from '../utils/audio';
 import { BannerAd320x50 } from '../components/BannerAd320x50';
 import { BannerAd300x250 } from '../components/BannerAd300x250';
+import { InGridAdCard } from '../components/InGridAdCard';
+import { AutoScrollSentinel } from '../components/AutoScrollSentinel';
 import { sortMediaNewestFirst, prefetchVideoSource } from '../utils/cloudMediaStore';
+import {
+  getEffectiveFreePreviewSeconds,
+  getGlobalFreePreviewSeconds,
+  loadUsedPreviewMap,
+} from '../utils/privatePreview';
 
 interface PrivateGalleryViewProps {
   privateVideos: PrivateVideoItem[];
@@ -30,24 +37,28 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
   onOpenRecharge,
   isAdmin = false,
   onOpenAdminPrivate,
+  bannerConfig,
 }) => {
   const [visibleCount, setVisibleCount] = React.useState(24);
   React.useEffect(() => {
     setVisibleCount(24);
   }, [selectedGallery]);
 
+  const [previewRevision, setPreviewRevision] = React.useState(0);
+  React.useEffect(() => {
+    const onPreviewUpdated = () => setPreviewRevision((r) => r + 1);
+    window.addEventListener('suzika-preview-used-updated', onPreviewUpdated);
+    return () => window.removeEventListener('suzika-preview-used-updated', onPreviewUpdated);
+  }, []);
+
   const unlockedIds = userProfile.unlockedPrivateVideoIds || [];
   const userCoins = userProfile.coins || 0;
   const pendingCount = userRequests.filter((r) => r.status === 'pending').length;
-  const usedPreviewSet = useMemo(() => {
-    try {
-      const raw = localStorage.getItem('suzika_private_2s_used_v1');
-      const parsed = raw ? JSON.parse(raw) : [];
-      return new Set<string>(Array.isArray(parsed) ? parsed : []);
-    } catch {
-      return new Set<string>();
-    }
-  }, [privateVideos.length]);
+  const globalFreeSeconds = getGlobalFreePreviewSeconds(bannerConfig);
+  const usedPreviewMap = useMemo(
+    () => loadUsedPreviewMap(),
+    [privateVideos.length, globalFreeSeconds, previewRevision]
+  );
 
   const filteredVideos = useMemo(
     () =>
@@ -62,23 +73,26 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
     [privateVideos, selectedGallery]
   );
 
-  // Pre-warm PrivateVideoModal chunk + Chunk 0/MOOV atom for top 4 visible videos so 1-click playback starts instantly
+  // Pre-warm PrivateVideoModal chunk + Chunk 0/MOOV atom for top 8 visible videos so 1-click playback starts instantly
   React.useEffect(() => {
     import('../components/PrivateVideoModal').catch(() => {});
     if (filteredVideos.length === 0) return;
     const timer = window.setTimeout(() => {
       let warmed = 0;
       for (const vid of filteredVideos) {
-        if (warmed >= 4) break;
+        if (warmed >= 3) break;
         const unlocked = isAdmin || unlockedIds.includes(vid.id);
-        if (unlocked || !usedPreviewSet.has(vid.id)) {
+        const freeSec = getEffectiveFreePreviewSeconds(vid, bannerConfig);
+        const usedSec = usedPreviewMap[vid.id];
+        const previewAvailable = freeSec > 0 && !(typeof usedSec === 'number' && usedSec >= freeSec);
+        if (unlocked || previewAvailable) {
           prefetchVideoSource(vid, { lightweightOnly: true });
           warmed++;
         }
       }
-    }, 100);
+    }, 120);
     return () => window.clearTimeout(timer);
-  }, [filteredVideos, isAdmin, unlockedIds, usedPreviewSet]);
+  }, [filteredVideos, isAdmin, unlockedIds, usedPreviewMap, bannerConfig]);
 
   return (
     <div className="w-full max-w-full min-w-0 space-y-4 pb-24 animate-in fade-in duration-300">
@@ -101,7 +115,9 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
               Private VIP Galleries
             </h1>
             <p className="text-xs text-[#c8cde0]">
-              প্রতিটি ভিডিওতে ২ সেকেন্ড ফ্রি প্রিভিউ — পুরো ভিডিও আনলক করতে কয়েন ব্যবহার করুন।
+              {globalFreeSeconds <= 0
+                ? 'ফ্রি প্রিভিউ বন্ধ (0s) — পুরো ভিডিও আনলক করতে কয়েন ব্যবহার করুন।'
+                : `প্রতিটি ভিডিওতে ডিফল্ট ${globalFreeSeconds} সেকেন্ড ফ্রি প্রিভিউ — পুরো ভিডিও আনলক করতে কয়েন ব্যবহার করুন।`}
             </p>
           </div>
 
@@ -205,8 +221,6 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
         })}
       </div>
 
-      <BannerAd320x50 placement="private-top" />
-
       {/* Blurred Private Videos Grid */}
       {filteredVideos.length === 0 ? (
         <div className="p-8 rounded-3xl bg-[#111522] border border-dashed border-[#ff35bb]/35 text-center space-y-3">
@@ -219,7 +233,7 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
               : `${selectedGallery} গ্যালারিতে এখনো কোনো ভিডিও নেই`}
           </h3>
           <p className="text-xs text-[#9da4b8] max-w-sm mx-auto leading-relaxed">
-            অ্যাডমিন প্যানেল থেকে <strong>Private VIP &amp; Coins</strong> সেকশনে গিয়ে Global Adult ও অন্যান্য প্রাইভেট গ্যালারির ভিডিও আপলোড করলেই এখানে ২ সেকেন্ড ফ্রি প্রিভিউ ও কয়েন লকসহ দেখা যাবে।
+            অ্যাডমিন প্যানেল থেকে <strong>Private VIP &amp; Coins</strong> সেকশনে গিয়ে Global Adult ও অন্যান্য প্রাইভেট গ্যালারির ভিডিও আপলোড করলেই এখানে আপনার সেট করা ফ্রি প্রিভিউ সময় ও কয়েন লকসহ দেখা যাবে।
           </p>
           <button
             type="button"
@@ -238,15 +252,23 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-4 w-full max-w-3xl mx-auto">
           {filteredVideos.slice(0, visibleCount).map((video, index) => {
             const isUnlocked = isAdmin || unlockedIds.includes(video.id);
+            const freeSec = getEffectiveFreePreviewSeconds(video, bannerConfig);
+            const usedSec = usedPreviewMap[video.id];
+            const previewUsed = freeSec <= 0 || (typeof usedSec === 'number' && usedSec >= freeSec);
 
-            const canPrefetch = isUnlocked || !usedPreviewSet.has(video.id);
+            const canPrefetch = isUnlocked || !previewUsed;
+            const showInGridAd = index === 2 || (index > 2 && (index - 2) % 5 === 0);
+            const adCardsSoFar = index >= 2 ? 1 + Math.floor((index - 2) / 5) : 0;
+            const totalGridCells = index + 1 + adCardsSoFar;
+            const showFullBanner = totalGridCells % 12 === 0 && index < Math.min(filteredVideos.length, visibleCount) - 1;
+            const adStep = Math.floor(totalGridCells / 12);
 
             return (
-              <div
-                key={video.id}
-                onMouseEnter={() => { if (canPrefetch) prefetchVideoSource(video); }}
-                onPointerDown={() => { if (canPrefetch) prefetchVideoSource(video); }}
-                onClick={() => {
+              <React.Fragment key={video.id}>
+                <div
+                  onMouseEnter={() => { if (canPrefetch) prefetchVideoSource(video, { lightweightOnly: true }); }}
+                  onPointerDown={() => { if (canPrefetch) prefetchVideoSource(video, { lightweightOnly: true }); }}
+                  onClick={() => {
                   soundFX.playPop();
                   onSelectVideo(video);
                 }}
@@ -279,8 +301,8 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
                 {/* Dark Vignette */}
                 <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-black/40" />
 
-                {/* Top Badges: Gallery + Coin Cost */}
-                <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-1 z-10">
+                {/* Top Badges: Gallery + Free Timing Status + Coin Cost */}
+                <div className="absolute top-2 left-2 right-2 flex items-start justify-between gap-1 z-10">
                   <span className="px-2 py-0.5 rounded-full bg-black/75 border border-white/15 text-[9px] font-bold text-[#ff8ce4] truncate">
                     {video.gallery}
                   </span>
@@ -291,17 +313,36 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
                       <span>Open</span>
                     </span>
                   ) : (
-                    <span className="px-2 py-0.5 rounded-full bg-amber-400 text-black text-[9px] font-black flex items-center gap-0.5 shrink-0 shadow">
-                      <Coins className="w-2.5 h-2.5" />
-                      <span>{video.coinPrice}</span>
-                    </span>
+                    <div className="flex flex-col items-end gap-1 shrink-0">
+                      <span className="px-2 py-0.5 rounded-full bg-amber-400 text-black text-[9px] font-black flex items-center gap-0.5 shadow">
+                        <Coins className="w-2.5 h-2.5" />
+                        <span>{video.coinPrice}</span>
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[8px] font-black flex items-center gap-0.5 border backdrop-blur-sm ${
+                          freeSec <= 0
+                            ? 'bg-red-500/85 border-red-300/40 text-white'
+                            : previewUsed
+                            ? 'bg-black/80 border-amber-400/50 text-amber-300'
+                            : 'bg-[#00d2ff]/85 border-white/30 text-black'
+                        }`}
+                      >
+                        {freeSec <= 0 || previewUsed ? (
+                          <Lock className="w-2 h-2" />
+                        ) : (
+                          <Clock className="w-2 h-2" />
+                        )}
+                        <span>
+                          {freeSec <= 0 ? '0s · লক' : previewUsed ? `${freeSec}s শেষ · লক` : `${freeSec}s ফ্রি`}
+                        </span>
+                      </span>
+                    </div>
                   )}
                 </div>
 
                 {/* Center Play / Lock CTA */}
                 <div className="absolute inset-0 flex flex-col items-center justify-center p-3 text-center z-10 space-y-2">
                   {(() => {
-                    const previewUsed = usedPreviewSet.has(video.id);
                     const canPlayOneClick = isUnlocked || !previewUsed;
                     return (
                       <>
@@ -322,9 +363,21 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
                         </div>
 
                         {!isUnlocked && (
-                          <span className="px-2.5 py-1 rounded-full bg-gradient-to-r from-[#ff2e63] via-[#ff35bb] to-[#8b4dff] text-white text-[10px] font-extrabold shadow-lg flex items-center gap-1">
-                            <Clock className="w-3 h-3" />
-                            <span>{previewUsed ? `আনলক (${video.coinPrice} Coins)` : '১ ক্লিকে প্লে (2s ফ্রি)'}</span>
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-white text-[10px] font-extrabold shadow-lg flex items-center gap-1 ${
+                              canPlayOneClick
+                                ? 'bg-gradient-to-r from-[#ff2e63] via-[#ff35bb] to-[#8b4dff]'
+                                : 'bg-black/80 border border-amber-400/50 text-amber-300'
+                            }`}
+                          >
+                            {canPlayOneClick ? <Clock className="w-3 h-3" /> : <Lock className="w-3 h-3" />}
+                            <span>
+                              {canPlayOneClick
+                                ? `১ ক্লিকে প্লে (${freeSec}s ফ্রি)`
+                                : freeSec <= 0
+                                ? `0s ফ্রি নেই · ${video.coinPrice} Coins`
+                                : `আনলক (${video.coinPrice} Coins)`}
+                            </span>
                           </span>
                         )}
                       </>
@@ -341,27 +394,43 @@ export const PrivateGalleryView: React.FC<PrivateGalleryViewProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Native In-Grid AD Card (placed at Row 2 Right slot #4 & repeating every 5 videos) */}
+              {showInGridAd && (
+                <InGridAdCard
+                  placement={`private-ingrid-${index}`}
+                  config={bannerConfig}
+                  aspectClass="aspect-[3/4]"
+                />
+              )}
+
+              {/* Periodic In-Feed Full-Width Banner Ad aligned cleanly on complete rows */}
+              {showFullBanner && (
+                <div className="col-span-full w-full max-w-full overflow-hidden my-1">
+                  {adStep % 2 === 1 ? (
+                    <BannerAd320x50 placement={`private-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
+                  ) : (
+                    <BannerAd300x250 placement={`private-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
+                  )}
+                </div>
+              )}
+            </React.Fragment>
             );
           })}
         </div>
-        {filteredVideos.length > visibleCount && (
-          <div className="flex justify-center pt-2">
-            <button
-              type="button"
-              onClick={() => {
-                soundFX.playPop();
-                setVisibleCount((c) => c + 24);
-              }}
-              className="px-6 py-2.5 rounded-2xl bg-gradient-to-r from-[#ff35bb]/20 to-[#8b4dff]/20 hover:from-[#ff35bb]/35 hover:to-[#8b4dff]/35 border border-[#ff35bb]/40 text-xs font-extrabold text-white transition-all"
-            >
-              আরও প্রাইভেট ভিডিও দেখুন (+24 · {filteredVideos.length - visibleCount}টি বাকি)
-            </button>
-          </div>
-        )}
+        <AutoScrollSentinel
+          hasMore={filteredVideos.length > visibleCount}
+          onLoadMore={() => setVisibleCount((c) => Math.min(filteredVideos.length, c + 24))}
+          label="আরও প্রাইভেট ভিডিও অটোমেটিক লোড হচ্ছে..."
+          remainingCount={Math.max(0, filteredVideos.length - visibleCount)}
+        />
         </>
       )}
 
-      <BannerAd300x250 placement="private-bottom" />
+      {/* Bottom Ad matching exact video grid width */}
+      <div className="w-full max-w-3xl mx-auto overflow-hidden">
+        <BannerAd300x250 placement="private-bottom" config={bannerConfig} className="!my-0" />
+      </div>
     </div>
   );
 };

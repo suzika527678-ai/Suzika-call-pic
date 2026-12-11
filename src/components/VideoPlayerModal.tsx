@@ -25,9 +25,9 @@ import {
   CheckCircle2,
   Coins,
 } from 'lucide-react';
-import { VideoItem, AppBannerConfig, UserProfile } from '../types';
+import { VideoItem, AppBannerConfig, UserProfile, CategoryType } from '../types';
 import { soundFX } from '../utils/audio';
-import { AdBanner } from './AdBanner';
+import { BannerAd320x50 } from './BannerAd320x50';
 import { triggerMediaDownload } from '../utils/downloadHelper';
 import { getLocalVideoBlob, saveLocalVideoBlob, parseYouTubeUrl, extractVideoMeta } from '../utils/videoStorage';
 import { formatLikes } from '../utils/formatters';
@@ -83,9 +83,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   totalVideosCount = 15,
   nextVideoSlotNumber,
 }) => {
-  // Private phone videos are NEVER locked or blurred
-  const isCoinLocked = video ? isCoinLockedVideo(video, userProfile) : false;
-  const isLocked = video ? (video.isPrivatePhoneVideo ? false : isVideoLocked(video, bannerConfig, userProfile)) : false;
+  // Private phone videos & Admin previews are NEVER locked or blurred
+  const isCoinLocked = !isAdmin && video ? isCoinLockedVideo(video, userProfile) : false;
+  const isLocked = !isAdmin && video ? (video.isPrivatePhoneVideo ? false : isVideoLocked(video, bannerConfig, userProfile)) : false;
   const coinCost = getMediaCoinPrice(video, bannerConfig);
   const userCoins = userProfile?.coins || 0;
   const [isUnlockingCoins, setIsUnlockingCoins] = useState(false);
@@ -94,6 +94,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [resolvedVideoUrl, setResolvedVideoUrl] = useState<string>('');
   const [isLocalDeviceMissing, setIsLocalDeviceMissing] = useState(false);
   const [isLoadingVideo, setIsLoadingVideo] = useState(true);
+  const [isPreparingPlayback, setIsPreparingPlayback] = useState(true);
   const [customLinkInput, setCustomLinkInput] = useState('');
   const [isUpdatingSource, setIsUpdatingSource] = useState(false);
   const [showLinkInput, setShowLinkInput] = useState(false);
@@ -102,18 +103,48 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [isAutoMuted, setIsAutoMuted] = useState(false);
   const [needsTapToPlay, setNeedsTapToPlay] = useState(false);
 
+  // Admin Smart Edit inside player
+  const [showAdminSmartEdit, setShowAdminSmartEdit] = useState<boolean>(isAdmin);
+  const [smartTitle, setSmartTitle] = useState(video?.title || '');
+  const [smartCategory, setSmartCategory] = useState<CategoryType>(video?.category || 'Cinematic');
+  const [smartDuration, setSmartDuration] = useState(video?.duration || '0:30');
+  const [smartBlurMode, setSmartBlurMode] = useState<'none' | 'blur' | 'coin'>(
+    video?.blurMode || (video?.isLocked ? 'coin' : 'none')
+  );
+  const [smartCoins, setSmartCoins] = useState(String(video?.coinPrice || coinCost));
+  const [smartSaved, setSmartSaved] = useState(false);
+
+  useEffect(() => {
+    if (!video) return;
+    setSmartTitle(video.title || '');
+    setSmartCategory(video.category || 'Cinematic');
+    setSmartDuration(video.duration || '0:30');
+    setSmartBlurMode(video.blurMode || (video.isLocked ? 'coin' : 'none'));
+    setSmartCoins(String(video.coinPrice || coinCost));
+    setSmartSaved(false);
+  }, [video?.id, video?.title, video?.category, video?.duration, video?.blurMode, video?.isLocked, video?.coinPrice]);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoElRef = useRef<HTMLVideoElement | null>(null);
   const triedIndexedDbRef = useRef<string | null>(null);
   const triedCloudChunksRef = useRef<string | null>(null);
   const waitingTimerRef = useRef<number | null>(null);
+  const stallRecoveryTimerRef = useRef<number | null>(null);
+  const pendingResumeTimeRef = useRef<number>(0);
+  const recoveringStallRef = useRef<boolean>(false);
+  const lastProgressAtRef = useRef<number>(Date.now());
+  const playInFlightRef = useRef<boolean>(false);
+  const lastMotionTimeRef = useRef<number>(0);
+  const lastMotionWallRef = useRef<number>(Date.now());
 
   const attemptOneClickPlay = (el: HTMLVideoElement | null) => {
-    if (!el) return;
+    if (!el || !el.paused || playInFlightRef.current) return;
     el.playsInline = true;
+    playInFlightRef.current = true;
     const p = el.play();
     if (p && typeof p.then === 'function') {
       p.then(() => {
+        playInFlightRef.current = false;
         setNeedsTapToPlay(false);
       }).catch(() => {
         el.muted = true;
@@ -121,10 +152,20 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         const mutedPlay = el.play();
         if (mutedPlay && typeof mutedPlay.then === 'function') {
           mutedPlay
-            .then(() => setNeedsTapToPlay(false))
-            .catch(() => setNeedsTapToPlay(true));
+            .then(() => {
+              playInFlightRef.current = false;
+              setNeedsTapToPlay(false);
+            })
+            .catch(() => {
+              playInFlightRef.current = false;
+              setNeedsTapToPlay(true);
+            });
+        } else {
+          playInFlightRef.current = false;
         }
       });
+    } else {
+      playInFlightRef.current = false;
     }
   };
 
@@ -305,6 +346,11 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     setShowLinkInput(false);
     setIsAutoMuted(false);
     setNeedsTapToPlay(false);
+    setIsPreparingPlayback(true);
+    playInFlightRef.current = false;
+    lastMotionTimeRef.current = 0;
+    lastMotionWallRef.current = Date.now();
+    lastProgressAtRef.current = Date.now();
     triedIndexedDbRef.current = null;
     triedCloudChunksRef.current = null;
 
@@ -316,11 +362,13 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         const objUrl = URL.createObjectURL((video as any).rawFile);
         setResolvedVideoUrl(objUrl);
         setIsLoadingVideo(false);
+        setIsPreparingPlayback(false);
         return;
       }
       if (rawUrl && rawUrl.startsWith('blob:')) {
         setResolvedVideoUrl(rawUrl);
         setIsLoadingVideo(false);
+        setIsPreparingPlayback(false);
         return;
       }
     }
@@ -338,6 +386,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (memUrl) {
       setResolvedVideoUrl(memUrl);
       setIsLoadingVideo(false);
+      setIsPreparingPlayback(false);
       return;
     }
 
@@ -363,6 +412,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     if (rawUrl && (rawUrl.startsWith('http://') || rawUrl.startsWith('https://') || rawUrl.startsWith('data:'))) {
       setResolvedVideoUrl(rawUrl);
       setIsLoadingVideo(false);
+      if (rawUrl.startsWith('data:')) setIsPreparingPlayback(false);
       return;
     }
 
@@ -506,6 +556,32 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     }
   }, [isLocked, isCoinLocked, video?.id]);
 
+  // Real playback motion watchdog: keep spinner visible until video frames actually advance
+  useEffect(() => {
+    if (!video || !resolvedVideoUrl || isLocked || isLocalDeviceMissing || videoError) return;
+    if (parseYouTubeUrl(resolvedVideoUrl || video.videoUrl).isYouTube) return;
+    lastMotionTimeRef.current = Number(videoElRef.current?.currentTime) || 0;
+    lastMotionWallRef.current = Date.now();
+    const watchdog = window.setInterval(() => {
+      const el = videoElRef.current;
+      if (!el) return;
+      const cur = Number(el.currentTime) || 0;
+      if (cur > lastMotionTimeRef.current + 0.01) {
+        lastMotionTimeRef.current = cur;
+        lastMotionWallRef.current = Date.now();
+        clearWaitingTimer();
+        setIsPreparingPlayback(false);
+        setIsLoadingVideo(false);
+        setNeedsTapToPlay(false);
+        return;
+      }
+      if (!el.paused && !el.ended && !needsTapToPlay && Date.now() - lastMotionWallRef.current > 350) {
+        setIsLoadingVideo(true);
+      }
+    }, 200);
+    return () => window.clearInterval(watchdog);
+  }, [video?.id, resolvedVideoUrl, isLocked, isLocalDeviceMissing, videoError, needsTapToPlay]);
+
   if (!video) return null;
 
   const handleShare = async () => {
@@ -523,8 +599,10 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
     try {
       setIsUpdatingSource(true);
-      await saveLocalVideoBlob(video.id, file);
-      const meta = await extractVideoMeta(file);
+      if (file.size <= 80 * 1024 * 1024) {
+        saveLocalVideoBlob(video.id, file).catch(() => {});
+      }
+      const meta = await extractVideoMeta(file, 2500);
 
       let persistedUrl = '';
       let isCloudChunked = false;
@@ -536,8 +614,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
       } else {
         const cloudRes = await uploadVideoToFirestoreChunks(video.id, file, file.name);
         persistedUrl = cloudRes.streamUrl;
-        isCloudChunked = true;
-        cloudChunkCount = cloudRes.totalChunks;
+        isCloudChunked = cloudRes.totalChunks > 0;
+        cloudChunkCount = cloudRes.totalChunks > 0 ? cloudRes.totalChunks : undefined;
         fileSizeBytes = cloudRes.sizeBytes;
       }
 
@@ -636,31 +714,125 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </button>
         </div>
 
-        {/* Admin Controls Bar (Edit & Delete Video) */}
+        {/* Admin Controls Bar (Smart Edit & Delete Video) */}
         {isAdmin && (
-          <div className="px-4 py-2.5 bg-[#ffd700]/10 border-b border-[#ffd700]/30 flex items-center justify-between gap-2">
-            <span className="text-[11px] font-bold text-[#ffd700] uppercase tracking-wider flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#ffd700]" />
-              <span>Admin Video Controls</span>
-            </span>
+          <div className="px-4 py-2.5 bg-[#0e1222] border-b border-[#ffd700]/30 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  setShowAdminSmartEdit((s) => !s);
+                }}
+                className="text-[11px] font-bold text-[#ffd700] uppercase tracking-wider flex items-center gap-1.5"
+              >
+                <Edit3 className="w-3.5 h-3.5 text-[#ffd700]" />
+                <span>Smart Edit (প্লে-র সাথে এডিট করুন)</span>
+              </button>
 
-            <div className="flex items-center gap-2">
-              {onDeleteVideo && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    soundFX.playPop();
-                    onDeleteVideo(video.id);
-                    onClose();
-                  }}
-                  className="px-3 py-1.5 rounded-xl bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/30 text-xs font-bold flex items-center gap-1.5 transition-colors active:scale-95"
-                  title="সরাসরি ভিডিও মুছুন (Delete Video)"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>ভিডিও ডিলিট (Delete Video)</span>
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {smartSaved && (
+                  <span className="text-[10px] font-black text-emerald-300 bg-emerald-500/20 px-2 py-0.5 rounded-full">
+                    ✓ Synced
+                  </span>
+                )}
+                {onDeleteVideo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playPop();
+                      onDeleteVideo(video.id);
+                      onClose();
+                    }}
+                    className="px-2.5 py-1 rounded-xl bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/30 text-[11px] font-bold flex items-center gap-1 transition-colors active:scale-95"
+                    title="সরাসরি ভিডিও মুছুন (Delete Video)"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>ডিলিট</span>
+                  </button>
+                )}
+              </div>
             </div>
+
+            {showAdminSmartEdit && onUpdateVideo && (
+              <div className="space-y-1.5 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  <input
+                    type="text"
+                    value={smartTitle}
+                    onChange={(e) => setSmartTitle(e.target.value)}
+                    placeholder="টাইটেল"
+                    className="sm:col-span-2 bg-[#080a12] border border-[#252a3d] focus:border-[#00d2ff] rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  />
+                  <select
+                    value={smartCategory}
+                    onChange={(e) => setSmartCategory(e.target.value as CategoryType)}
+                    className="bg-[#080a12] border border-[#252a3d] focus:border-[#00d2ff] rounded-lg px-2 py-1.5 text-xs text-white"
+                  >
+                    {(['Glamour', 'Portraits', 'Nature', 'Aesthetic', 'Cinematic', 'Night', 'Urban', 'Style'] as CategoryType[]).map((c) => (
+                      <option key={c} value={c} className="bg-[#080a12]">
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={smartDuration}
+                    onChange={(e) => setSmartDuration(e.target.value)}
+                    placeholder="0:30"
+                    className="w-16 bg-[#080a12] border border-[#252a3d] rounded-lg px-2 py-1 text-[11px] text-white text-center"
+                    title="Duration"
+                  />
+                  <select
+                    value={smartBlurMode}
+                    onChange={(e) => setSmartBlurMode(e.target.value as 'none' | 'blur' | 'coin')}
+                    className="bg-[#080a12] border border-[#252a3d] rounded-lg px-2 py-1 text-[11px] font-bold text-white"
+                  >
+                    <option value="none">ক্লিয়ার</option>
+                    <option value="blur">শুধু ব্লার</option>
+                    <option value="coin">কয়েন লক</option>
+                  </select>
+                  {smartBlurMode === 'coin' && (
+                    <div className="flex items-center gap-1 bg-[#080a12] border border-amber-500/40 rounded-lg px-2 py-1">
+                      <Coins className="w-3 h-3 text-amber-400" />
+                      <input
+                        type="number"
+                        min={1}
+                        value={smartCoins}
+                        onChange={(e) => setSmartCoins(e.target.value)}
+                        className="w-12 bg-transparent text-[11px] text-amber-300 font-bold text-center focus:outline-none"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextCoins = Math.max(1, Math.floor(Number(smartCoins) || coinCost || 50));
+                      const updated: VideoItem = {
+                        ...video,
+                        title: smartTitle.trim() || video.title,
+                        category: smartCategory,
+                        duration: smartDuration.trim() || video.duration,
+                        blurMode: smartBlurMode,
+                        isLocked: smartBlurMode === 'coin',
+                        ...(smartBlurMode === 'coin' ? { coinPrice: nextCoins } : {}),
+                      };
+                      soundFX.playSuccess();
+                      await onUpdateVideo(updated);
+                      setSmartSaved(true);
+                      window.setTimeout(() => setSmartSaved(false), 1800);
+                    }}
+                    className="ml-auto px-3 py-1 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-500 text-black text-[11px] font-black flex items-center gap-1 shadow active:scale-95"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>সেভ + সিঙ্ক</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -810,11 +982,23 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
               )}
             </div>
           ) : (!resolvedVideoUrl && isLoadingVideo) ? (
-            /* Loading Video Indicator - only before video URL is resolved */
-            <div className="flex flex-col items-center justify-center p-6 text-center">
-              <Loader2 className="w-10 h-10 text-[#8b4dff] animate-spin mb-3" />
-              <p className="text-sm font-semibold text-white">ভিডিও প্রস্তুত হচ্ছে...</p>
-              <p className="text-xs text-[#9da4b8] mt-1">HD স্ট্রিমিং ও স্টোরেজ লোড হচ্ছে</p>
+            /* Loading Video Indicator - over poster while resolving stream */
+            <div className="relative w-full h-full flex items-center justify-center">
+              {video.thumbnailUrl && (
+                <img
+                  src={video.thumbnailUrl}
+                  alt={video.title}
+                  className="w-full h-full object-cover blur-md scale-105 opacity-55"
+                />
+              )}
+              <div className="absolute inset-0 bg-black/50 backdrop-blur-[2px] flex flex-col items-center justify-center p-6 text-center gap-2.5">
+                <div className="w-14 h-14 rounded-full bg-black/75 border border-white/15 flex items-center justify-center shadow-2xl">
+                  <Loader2 className="w-8 h-8 text-[#ff35bb] animate-spin" />
+                </div>
+                <p className="px-3 py-1 rounded-full bg-black/75 border border-white/15 text-xs font-bold text-white shadow-lg">
+                  ভিডিও লোড হচ্ছে...
+                </p>
+              </div>
             </div>
           ) : isLocalDeviceMissing || videoError ? (
             /* Clean Real Error & Recovery Card (No Fake Demo Buttons) */
@@ -893,13 +1077,27 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             </div>
           ) : isYouTubeEmbed ? (
             /* YouTube Iframe */
-            <iframe
-              src={youtubeEmbedUrl}
-              title={video.title}
-              className="w-full h-full border-0"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              allowFullScreen
-            />
+            <div className="relative w-full h-full">
+              <iframe
+                src={youtubeEmbedUrl}
+                title={video.title}
+                onLoad={() => {
+                  setIsPreparingPlayback(false);
+                  setIsLoadingVideo(false);
+                }}
+                className="w-full h-full border-0"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
+              {isPreparingPlayback && (
+                <div className="absolute inset-0 z-20 bg-black/55 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2.5 pointer-events-none">
+                  <div className="w-12 h-12 rounded-full bg-black/70 border border-white/15 flex items-center justify-center shadow-xl">
+                    <Loader2 className="w-7 h-7 text-[#ff35bb] animate-spin" />
+                  </div>
+                  <span className="text-xs font-bold text-white/90">ভিডিও লোড হচ্ছে...</span>
+                </div>
+              )}
+            </div>
           ) : (
             /* Standard HTML5 Video Player */
             <div className="relative w-full h-full flex items-center justify-center">
@@ -914,39 +1112,113 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                 autoPlay
                 playsInline
                 preload="auto"
+                onLoadStart={() => {
+                  lastProgressAtRef.current = Date.now();
+                  if (!resolvedVideoUrl.startsWith('blob:') && !resolvedVideoUrl.startsWith('data:')) {
+                    setIsPreparingPlayback(true);
+                  }
+                }}
+                onProgress={() => {
+                  lastProgressAtRef.current = Date.now();
+                }}
                 onWaiting={(e) => {
                   const el = e.currentTarget;
                   if (el.readyState >= 3) return;
                   clearWaitingTimer();
-                  waitingTimerRef.current = window.setTimeout(() => {
-                    if (el.readyState < 3) setIsLoadingVideo(true);
-                  }, 280);
+                  setIsLoadingVideo(true);
+                  if (!stallRecoveryTimerRef.current && !resolvedVideoUrl.startsWith('blob:')) {
+                    stallRecoveryTimerRef.current = window.setTimeout(async () => {
+                      stallRecoveryTimerRef.current = null;
+                      if (
+                        !video ||
+                        recoveringStallRef.current ||
+                        resolvedVideoUrl.startsWith('blob:') ||
+                        el.readyState >= 3 ||
+                        Date.now() - lastProgressAtRef.current < 6000
+                      ) {
+                        return;
+                      }
+                      recoveringStallRef.current = true;
+                      try {
+                        const targetId = extractStreamVideoId(resolvedVideoUrl) || video.id;
+                        const currentPos = Number(el.currentTime) || 0;
+                        const cloudBlob = await fetchVideoBlobFromFirestoreChunks(targetId);
+                        if (cloudBlob && cloudBlob.size > 0) {
+                          pendingResumeTimeRef.current = currentPos;
+                          setResolvedVideoUrl(setCachedMemoryVideoBlob(video.id, cloudBlob));
+                          setIsPreparingPlayback(false);
+                          setIsLoadingVideo(false);
+                        }
+                      } catch {
+                      } finally {
+                        recoveringStallRef.current = false;
+                      }
+                    }, 7500);
+                  }
                 }}
-                onPlaying={() => {
-                  clearWaitingTimer();
-                  setIsLoadingVideo(false);
+                onStalled={(e) => {
+                  if (e.currentTarget.readyState < 3) {
+                    setIsLoadingVideo(true);
+                  }
+                }}
+                onPlaying={(e) => {
+                  lastProgressAtRef.current = Date.now();
+                  const el = e.currentTarget;
                   setNeedsTapToPlay(false);
+                  if (el.currentTime > 0.03 || resolvedVideoUrl.startsWith('blob:') || resolvedVideoUrl.startsWith('data:')) {
+                    lastMotionTimeRef.current = el.currentTime;
+                    lastMotionWallRef.current = Date.now();
+                    clearWaitingTimer();
+                    if (stallRecoveryTimerRef.current) {
+                      window.clearTimeout(stallRecoveryTimerRef.current);
+                      stallRecoveryTimerRef.current = null;
+                    }
+                    setIsPreparingPlayback(false);
+                    setIsLoadingVideo(false);
+                  }
                 }}
                 onCanPlay={(e) => {
-                  clearWaitingTimer();
-                  setIsLoadingVideo(false);
+                  lastProgressAtRef.current = Date.now();
+                  // Keep spinner visible until real frame motion begins; only ensure playback starts
                   attemptOneClickPlay(e.currentTarget);
                 }}
                 onLoadedMetadata={(e) => {
-                  clearWaitingTimer();
-                  setIsLoadingVideo(false);
+                  lastProgressAtRef.current = Date.now();
+                  const el = e.currentTarget;
+                  if (pendingResumeTimeRef.current > 0 && Number.isFinite(el.duration) && pendingResumeTimeRef.current < el.duration) {
+                    try {
+                      el.currentTime = pendingResumeTimeRef.current;
+                    } catch {}
+                    pendingResumeTimeRef.current = 0;
+                  }
+                  attemptOneClickPlay(el);
+                }}
+                onLoadedData={(e) => {
+                  lastProgressAtRef.current = Date.now();
                   attemptOneClickPlay(e.currentTarget);
                 }}
-                onLoadedData={() => {
-                  clearWaitingTimer();
-                  setIsLoadingVideo(false);
-                }}
-                onTimeUpdate={() => {
-                  clearWaitingTimer();
-                  if (isLoadingVideo) setIsLoadingVideo(false);
+                onTimeUpdate={(e) => {
+                  lastProgressAtRef.current = Date.now();
+                  const cur = Number(e.currentTarget.currentTime) || 0;
+                  if (cur > 0.03) {
+                    lastMotionTimeRef.current = cur;
+                    lastMotionWallRef.current = Date.now();
+                    clearWaitingTimer();
+                    if (stallRecoveryTimerRef.current) {
+                      window.clearTimeout(stallRecoveryTimerRef.current);
+                      stallRecoveryTimerRef.current = null;
+                    }
+                    if (isPreparingPlayback) setIsPreparingPlayback(false);
+                    if (isLoadingVideo) setIsLoadingVideo(false);
+                  }
                 }}
                 onEnded={() => {
                   clearWaitingTimer();
+                  if (stallRecoveryTimerRef.current) {
+                    window.clearTimeout(stallRecoveryTimerRef.current);
+                    stallRecoveryTimerRef.current = null;
+                  }
+                  setIsPreparingPlayback(false);
                   setIsLoadingVideo(false);
                 }}
                 onError={async (e) => {
@@ -959,6 +1231,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         const activeBlobUrl = setCachedMemoryVideoBlob(video.id, localBlob);
                         setResolvedVideoUrl(activeBlobUrl);
                         setVideoError(false);
+                        setIsPreparingPlayback(false);
                         setIsLoadingVideo(false);
                         tryHealVideoInBackground(localBlob, resolvedVideoUrl, video);
                         return;
@@ -973,12 +1246,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       if (cloudBlob && cloudBlob.size > 0) {
                         setResolvedVideoUrl(setCachedMemoryVideoBlob(video.id, cloudBlob));
                         setVideoError(false);
+                        setIsPreparingPlayback(false);
                         setIsLoadingVideo(false);
                         return;
                       }
                     } catch {}
                   }
                   setVideoError(true);
+                  setIsPreparingPlayback(false);
                   setIsLoadingVideo(false);
                 }}
                 className="w-full h-full object-contain"
@@ -1022,9 +1297,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                   </span>
                 </button>
               )}
-              {isLoadingVideo && (
-                <div className="absolute inset-0 bg-black/40 flex items-center justify-center pointer-events-none">
-                  <Loader2 className="w-8 h-8 text-[#ff35bb] animate-spin" />
+              {(isPreparingPlayback || isLoadingVideo) && !needsTapToPlay && (
+                <div className="absolute inset-0 z-20 bg-black/50 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2.5 pointer-events-none transition-opacity duration-150">
+                  <div className="relative w-14 h-14 rounded-full bg-black/75 border border-white/15 flex items-center justify-center shadow-2xl">
+                    <Loader2 className="w-8 h-8 text-[#ff35bb] animate-spin" />
+                  </div>
+                  <span className="px-3 py-1 rounded-full bg-black/75 border border-white/15 text-white text-[11px] font-bold tracking-wide shadow-lg">
+                    {isPreparingPlayback ? 'ভিডিও লোড হচ্ছে...' : 'বাফারিং হচ্ছে...'}
+                  </span>
+                  <div className="absolute bottom-0 left-0 right-0 h-1 bg-white/10 overflow-hidden">
+                    <div className="h-full w-1/2 bg-gradient-to-r from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] animate-pulse" />
+                  </div>
                 </div>
               )}
             </div>
@@ -1103,9 +1386,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
         </div>
 
-        {/* Compact Banner Ad under Video */}
-        <div className="px-4 py-2 bg-[#0c0f1c]">
-          <AdBanner slotName="video-modal-bottom" format="compact" config={bannerConfig} />
+        {/* Slim Banner Ad under Video */}
+        <div className="px-3 py-2 bg-[#0c0f1c] overflow-hidden">
+          <BannerAd320x50 placement="video-modal-bottom" config={bannerConfig} className="!my-0" />
         </div>
       </div>
     </div>

@@ -235,3 +235,174 @@
     opacity: 0;
   }
 }
+
+/* Animated 5-color RGB Neon Lighting (Red, Blue, Green, Purple, Cyan) */
+@keyframes suzika-rgb-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes suzika-rgb-aura-pulse {
+  0%, 100% {
+    opacity: 0.65;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.98;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes suzika-typing-bounce {
+  0%, 80%, 100% {
+    transform: translateY(0);
+    opacity: 0.45;
+  }
+  40% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+.suzika-rgb-conic-bg {
+  background: conic-gradient(
+    from 0deg,
+    #ff2a5f,
+    #2979ff,
+    #00e676,
+    #8b4dff,
+    #00d2ff,
+    #ff2a5f
+  );
+  animation: suzika-rgb-spin 3.8s linear infinite;
+  will-change: transform;
+}
+
+.suzika-rgb-aura {
+  background: radial-gradient(
+    circle at 30% 30%,
+    rgba(255, 42, 95, 0.55),
+    rgba(41, 121, 255, 0.42) 35%,
+    rgba(0, 230, 118, 0.35) 55%,
+    rgba(139, 77, 255, 0.48) 75%,
+    rgba(0, 210, 255, 0.52) 100%
+  );
+  filter: blur(12px);
+  animation: suzika-rgb-aura-pulse 2.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.suzika-rgb-photo-ring {
+  background: conic-gradient(
+    from 45deg,
+    rgba(255, 42, 95, 0.85),
+    rgba(41, 121, 255, 0.85),
+    rgba(0, 230, 118, 0.8),
+    rgba(139, 77, 255, 0.9),
+    rgba(0, 210, 255, 0.9),
+    rgba(255, 42, 95, 0.85)
+  );
+  animation: suzika-rgb-spin 7.5s linear infinite;
+  will-change: transform;
+}
+
+.suzika-typing-dot {
+  animation: suzika-typing-bounce 1.2s ease-in-out infinite;
+}
+
+.suzika-chat-fab-ring {
+  background: conic-gradient(
+    from 0deg,
+    #00d2ff,
+    #2979ff,
+    #8b4dff,
+    #ff35bb,
+    #00d2ff
+  );
+  animation: suzika-rgb-spin 3.2s linear infinite;
+  will-change: transform;
+}
+
+.suzika-chat-fab-aura {
+  background: radial-gradient(
+    circle at 35% 35%,
+    rgba(0, 210, 255, 0.65),
+    rgba(41, 121, 255, 0.52) 32%,
+    rgba(139, 77, 255, 0.55) 66%,
+    rgba(255, 53, 187, 0.62) 100%
+  );
+  filter: blur(14px);
+  animation: suzika-rgb-aura-pulse 2.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+/* Dynamic animated RGB border & flowing text for payment copy confirmation */
+@keyframes suzika-rgb-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.suzika-rgb-copy-border {
+  background: linear-gradient(
+    90deg,
+    #ff2a5f,
+    #ff9f1c,
+    #00e676,
+    #00d2ff,
+    #8b4dff,
+    #ff35bb,
+    #ff2a5f
+  );
+  background-size: 300% 300%;
+  animation: suzika-rgb-flow 2.8s linear infinite;
+  box-shadow: 0 0 16px rgba(0, 210, 255, 0.25), 0 0 10px rgba(255, 53, 187, 0.22);
+}
+
+.suzika-rgb-copy-text {
+  background: linear-gradient(
+    90deg,
+    #ff5e7e,
+    #ffd166,
+    #4ade80,
+    #38bdf8,
+    #c084fc,
+    #ff6bd6,
+    #ff5e7e
+  );
+  background-size: 300% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: suzika-rgb-flow 2.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .suzika-rgb-conic-bg,
+  .suzika-rgb-aura,
+  .suzika-rgb-photo-ring,
+  .suzika-typing-dot,
+  .suzika-chat-fab-ring,
+  .suzika-chat-fab-aura,
+  .suzika-rgb-copy-border,
+  .suzika-rgb-copy-text {
+    animation: none !important;
+  }
+
+  .suzika-rgb-copy-text {
+    color: #34d399;
+    background: none;
+    -webkit-text-fill-color: #34d399;
+  }
+}
+

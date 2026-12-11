@@ -1,17 +1,23 @@
-import React, { useState } from 'react';
-import { X, User, Phone, Camera, Check, AlertCircle, Sparkles } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { X, User, Phone, Camera, AlertCircle, Sparkles, Lock, ShieldCheck } from 'lucide-react';
 import { soundFX } from '../utils/audio';
 import { compressImageFile } from '../utils/imageCompressor';
+import { StoredDeviceBoundAccount, UserLoginResult } from '../utils/deviceAccountGuard';
 
 interface LoginModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onLogin: (name: string, phone: string, avatarUrl?: string) => void;
+  onLogin: (
+    name: string,
+    phone: string,
+    avatarUrl?: string
+  ) => UserLoginResult | void | Promise<UserLoginResult | void>;
   initialName?: string;
   initialPhone?: string;
   initialAvatarUrl?: string;
   isEditing?: boolean;
   reasonText?: string | null;
+  boundAccountHint?: StoredDeviceBoundAccount | null;
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -23,19 +29,32 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   initialAvatarUrl = '',
   isEditing = false,
   reasonText = null,
+  boundAccountHint = null,
 }) => {
   const [name, setName] = useState(initialName);
   const [phone, setPhone] = useState(initialPhone);
   const [avatarUrl, setAvatarUrl] = useState(initialAvatarUrl);
   const [error, setError] = useState<string | null>(null);
   const [isCompressing, setIsCompressing] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setName(initialName || '');
+    setPhone(initialPhone || boundAccountHint?.phone || '');
+    setAvatarUrl(initialAvatarUrl || '');
+    setError(null);
+  }, [isOpen, initialName, initialPhone, initialAvatarUrl, boundAccountHint?.phone]);
 
   if (!isOpen) return null;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const isPhoneLockedOnEdit = Boolean(isEditing && initialPhone);
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const cleanName = name.trim();
-    const cleanPhone = phone.trim();
+    const cleanPhone = (isPhoneLockedOnEdit ? initialPhone : phone).trim();
 
     if (!cleanName) {
       setError('অনুগ্রহ করে আপনার নাম লিখুন।');
@@ -50,9 +69,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     }
 
     setError(null);
-    soundFX.playSuccess();
-    onLogin(cleanName, cleanPhone, avatarUrl);
-    onClose();
+    setIsSubmitting(true);
+    try {
+      const result = await onLogin(cleanName, cleanPhone, avatarUrl);
+      if (result && result.ok === false) {
+        setError(result.error || 'এক ডিভাইসে একটির বেশি অ্যাকাউন্ট খোলা যাবে না!');
+        soundFX.playPop();
+        return;
+      }
+      soundFX.playSuccess();
+      onClose();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -73,7 +102,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-[250] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in duration-200">
-      <div 
+      <div
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-sm rounded-3xl bg-gradient-to-b from-[#1b152d] via-[#111422] to-[#0c0f1a] border border-[#ff35bb]/40 shadow-2xl shadow-[#ff35bb]/20 p-5 relative overflow-hidden animate-in zoom-in-95 duration-200"
       >
@@ -90,10 +119,12 @@ export const LoginModal: React.FC<LoginModalProps> = ({
             </div>
             <div>
               <h3 className="font-display font-black text-base text-white">
-                {isEditing ? 'প্রোফাইল তথ্য এডিট' : 'ইউজার লগইন'}
+                {isEditing ? 'প্রোফাইল তথ্য এডিট' : 'ইউজার অ্যাকাউন্ট / লগইন'}
               </h3>
               <p className="text-[11px] text-[#9da4b8]">
-                {isEditing ? 'আপনার নাম ও মোবাইল আপডেট করুন' : 'নাম ও মোবাইল নম্বর দিয়ে প্রবেশ করুন'}
+                {isEditing
+                  ? 'আপনার নাম ও ছবি আপডেট করুন'
+                  : 'অ্যাকাউন্ট খুললে ২০টি ফ্রি SMS পাবেন'}
               </p>
             </div>
           </div>
@@ -117,6 +148,33 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               🔒 {reasonText}
             </div>
           )}
+
+          {!isEditing && boundAccountHint?.phone && (
+            <div className="p-2.5 rounded-xl bg-amber-500/12 border border-amber-400/35 text-[11px] text-amber-200 leading-snug space-y-1.5">
+              <div className="flex items-center gap-1.5 font-bold text-amber-300">
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span>এই ডিভাইসে নিবন্ধিত অ্যাকাউন্ট: {boundAccountHint.phone}</span>
+              </div>
+              <p className="text-[10px] text-amber-100/80">
+                এক ডিভাইসে শুধু ১টি অ্যাকাউন্ট ব্যবহার করা যাবে। এই নম্বরেই আবার প্রবেশ করুন।
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  if (boundAccountHint.name && !name.trim()) {
+                    setName(boundAccountHint.name);
+                  }
+                  setPhone(boundAccountHint.phone);
+                  setError(null);
+                  soundFX.playPop();
+                }}
+                className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/40 text-[10px] font-bold text-amber-200 transition-colors"
+              >
+                নিবন্ধিত নম্বর বসান ({boundAccountHint.phone})
+              </button>
+            </div>
+          )}
+
           {error && (
             <div className="p-2.5 rounded-xl bg-red-500/15 border border-red-500/30 flex items-center gap-2 text-xs text-red-300">
               <AlertCircle className="w-4 h-4 text-red-400 shrink-0" />
@@ -195,28 +253,45 @@ export const LoginModal: React.FC<LoginModalProps> = ({
               <Phone className="w-3 h-3 text-emerald-400" />
               <span>মোবাইল নম্বর</span>
               <span className="text-red-400">*</span>
+              {isPhoneLockedOnEdit && (
+                <span className="ml-auto inline-flex items-center gap-1 text-[10px] text-amber-300 font-semibold">
+                  <Lock className="w-2.5 h-2.5" /> লক করা
+                </span>
+              )}
             </label>
             <input
               type="tel"
               required
+              readOnly={isPhoneLockedOnEdit}
               value={phone}
               onChange={(e) => {
+                if (isPhoneLockedOnEdit) return;
                 setPhone(e.target.value);
                 if (error) setError(null);
               }}
               placeholder="যেমন: 017XXXXXXXX বা 018XXXXXXXX"
-              className="w-full bg-[#0d101c] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white font-mono placeholder-[#9da4b8]/50 focus:outline-none transition-colors"
+              className={`w-full rounded-xl px-3 py-2 text-xs font-mono focus:outline-none transition-colors ${
+                isPhoneLockedOnEdit
+                  ? 'bg-[#090b14] border border-[#23283b] text-[#9da4b8] cursor-not-allowed'
+                  : 'bg-[#0d101c] border border-[#252a3d] focus:border-[#00d2ff] text-white placeholder-[#9da4b8]/50'
+              }`}
             />
+            {isPhoneLockedOnEdit && (
+              <p className="text-[10px] text-[#9da4b8]">
+                এক ডিভাইসে ১টি অ্যাকাউন্ট — মোবাইল নম্বর পরিবর্তন করা যাবে না।
+              </p>
+            )}
           </div>
 
           {/* Submit Button */}
           <div className="pt-2">
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] text-white text-xs font-black shadow-lg shadow-[#ff35bb]/20 hover:opacity-95 active:scale-95 transition-all flex items-center justify-center gap-1.5"
+              disabled={isSubmitting || isCompressing}
+              className="w-full min-h-[44px] py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] text-white text-xs font-black shadow-lg shadow-[#ff35bb]/20 hover:opacity-95 active:scale-95 transition-all flex items-center justify-center gap-1.5 disabled:opacity-60"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>{isEditing ? 'তথ্য আপডেট করুন' : 'লগইন করুন'}</span>
+              <span>{isEditing ? 'তথ্য আপডেট করুন' : 'অ্যাকাউন্ট খুলুন / লগইন'}</span>
             </button>
           </div>
         </form>

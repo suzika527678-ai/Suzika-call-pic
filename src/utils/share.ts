@@ -51,6 +51,33 @@ export function buildPublicShareUrl(
 }
 
 /**
+ * Builds the dedicated IMO-optimized share URL (`/imo`) that serves a clean
+ * 1200x630 landscape preview card and avoids imo's stale root-URL cache.
+ */
+export function buildImoShareUrl(configuredShareUrl?: string): string {
+  const win = typeof window !== 'undefined' ? window : null;
+  const originUrl = win ? win.location.origin : 'https://suzikacallpic-live.web.app';
+  const isCustomHostedDomain =
+    Boolean(win) &&
+    !win!.location.hostname.includes('.run.app') &&
+    win!.location.hostname !== 'localhost' &&
+    win!.location.hostname !== '127.0.0.1';
+
+  let baseOrigin = '';
+  const cfg = (configuredShareUrl || '').trim();
+  if (cfg && !cfg.includes('vercel.app') && !(isCustomHostedDomain && cfg.includes('ais-pre-'))) {
+    try {
+      const normalizedCfg = cfg.includes('ais-dev-') ? cfg.replace('ais-dev-', 'ais-pre-') : cfg;
+      baseOrigin = new URL(normalizedCfg).origin;
+    } catch {}
+  }
+  if (!baseOrigin) {
+    baseOrigin = originUrl.includes('ais-dev-') ? originUrl.replace('ais-dev-', 'ais-pre-') : originUrl;
+  }
+  return `${baseOrigin.replace(/\/+$/, '')}/imo`;
+}
+
+/**
  * Builds a unique per-picture share URL (`/s/<linkId>`) so each saved preview image
  * gets its own dedicated OpenGraph image & link.
  */
@@ -87,7 +114,7 @@ let preloadPromise: Promise<File | null> | null = null;
 
 /**
  * Generates a crisp JPEG SUZIKA Call Pic branded logo card directly in-memory
- * if the static /link-preview-v4.jpg fetch isn't cached yet, guaranteeing zero async delay
+ * if the static /link-preview-v5.jpg fetch isn't cached yet, guaranteeing zero async delay
  * so mobile browsers never drop the user-gesture token before navigator.share().
  */
 function buildInstantCanvasLogoFile(): Promise<File | null> {
@@ -183,11 +210,11 @@ function dataUrlToFile(dataUrl: string, filename = 'suzika-call-pic-preview.jpg'
 }
 
 /**
- * Preloads the Admin-configured preview image (or /link-preview-v4.jpg) into memory
+ * Preloads the Admin-configured preview image (or /link-preview-v5.jpg) into memory
  * so tapping Share has 0 network wait and preserves navigator.share({ files }) gesture.
  */
 export function preloadShareLogoFile(customPreviewUrl?: string): Promise<File | null> {
-  const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v4.jpg';
+  const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v5.jpg';
   if (cachedLogoFile && cachedPreviewKey === targetSrc) {
     return Promise.resolve(cachedLogoFile);
   }
@@ -207,9 +234,9 @@ export function preloadShareLogoFile(customPreviewUrl?: string): Promise<File | 
       }
     }
 
-    const candidates = targetSrc === '/link-preview-v4.jpg'
-      ? ['/link-preview-v4.jpg']
-      : [targetSrc, '/link-preview-v4.jpg'];
+    const candidates = targetSrc === '/link-preview-v5.jpg'
+      ? ['/link-preview-v5.jpg']
+      : [targetSrc, '/link-preview-v5.jpg'];
 
     for (const url of candidates) {
       try {
@@ -247,7 +274,7 @@ if (typeof window !== 'undefined') {
  */
 export async function downloadShareLogoCard(customPreviewUrl?: string): Promise<boolean> {
   try {
-    const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v4.jpg';
+    const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v5.jpg';
     const file =
       cachedLogoFile && cachedPreviewKey === targetSrc
         ? cachedLogoFile
@@ -279,7 +306,7 @@ export async function shareAppWithLogo(
 ): Promise<ShareAppResult> {
   const shareTitle = customTitle?.trim() || 'SUZIKA Call Pic';
   const shareTextWithLink = `${shareTitle} — HD ছবি ও ফুল-স্ক্রিন ভিডিও রিলস দেখতে নিচের লিংকে ক্লিক করুন:\n${appUrl}`;
-  const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v4.jpg';
+  const targetSrc = (customPreviewUrl || '').trim() || '/link-preview-v5.jpg';
 
   if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     // 1. Try attaching preloaded preview File synchronously within the user-gesture window

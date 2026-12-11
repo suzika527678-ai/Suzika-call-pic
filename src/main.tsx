@@ -6,11 +6,11 @@ import './index.css';
 declare const __SUZIKA_BUILD_ID__: string;
 
 if (typeof window !== 'undefined') {
+  const runtimeBuildId = typeof __SUZIKA_BUILD_ID__ !== 'undefined' ? __SUZIKA_BUILD_ID__ : 'dev';
   try {
-    const buildId = typeof __SUZIKA_BUILD_ID__ !== 'undefined' ? __SUZIKA_BUILD_ID__ : 'dev';
-    if (buildId && buildId !== 'dev') {
+    if (runtimeBuildId && runtimeBuildId !== 'dev') {
       const prevBuildId = localStorage.getItem('suzika_build_id');
-      if (prevBuildId !== buildId) {
+      if (prevBuildId !== runtimeBuildId) {
         [
           'zuzika_photos_v4',
           'zuzika_videos_v4',
@@ -21,7 +21,7 @@ if (typeof window !== 'undefined') {
             localStorage.removeItem(k);
           } catch {}
         });
-        localStorage.setItem('suzika_build_id', buildId);
+        localStorage.setItem('suzika_build_id', runtimeBuildId);
         if (prevBuildId && 'caches' in window) {
           caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))).catch(() => {});
         }
@@ -35,51 +35,70 @@ if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event('suzika-pwa-prompt-ready'));
   });
 
+  const isDevRuntime =
+    !runtimeBuildId ||
+    runtimeBuildId === 'dev' ||
+    window.location.hostname.includes('ais-dev-') ||
+    window.location.hostname === 'localhost';
+
   if ('serviceWorker' in navigator) {
-    const hadController = Boolean(navigator.serviceWorker.controller);
-    let refreshing = false;
+    if (isDevRuntime) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+      if ('caches' in window) {
+        caches
+          .keys()
+          .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+          .catch(() => {});
+      }
+    } else {
+      const hadController = Boolean(navigator.serviceWorker.controller);
+      let refreshing = false;
 
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || refreshing) return;
-      refreshing = true;
-      window.location.reload();
-    });
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (!hadController || refreshing) return;
+        refreshing = true;
+        window.location.reload();
+      });
 
-    navigator.serviceWorker
-      .register('/sw.js', { scope: '/', updateViaCache: 'none' })
-      .then((reg) => {
-        if (reg.waiting && navigator.serviceWorker.controller) {
-          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
-        }
+      navigator.serviceWorker
+        .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+        .then((reg) => {
+          if (reg.waiting && navigator.serviceWorker.controller) {
+            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          }
 
-        reg.addEventListener('updatefound', () => {
-          const newWorker = reg.installing;
-          if (!newWorker) return;
-          newWorker.addEventListener('statechange', () => {
-            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
-              newWorker.postMessage({ type: 'SKIP_WAITING' });
+          reg.addEventListener('updatefound', () => {
+            const newWorker = reg.installing;
+            if (!newWorker) return;
+            newWorker.addEventListener('statechange', () => {
+              if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                newWorker.postMessage({ type: 'SKIP_WAITING' });
+              }
+            });
+          });
+
+          reg.update().catch(() => {});
+
+          let lastUpdateCheckAt = Date.now();
+          const checkForSwUpdate = () => {
+            const now = Date.now();
+            if (now - lastUpdateCheckAt < 60_000) return;
+            lastUpdateCheckAt = now;
+            reg.update().catch(() => {});
+          };
+
+          window.addEventListener('online', checkForSwUpdate);
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              checkForSwUpdate();
             }
           });
-        });
-
-        reg.update().catch(() => {});
-
-        let lastUpdateCheckAt = Date.now();
-        const checkForSwUpdate = () => {
-          const now = Date.now();
-          if (now - lastUpdateCheckAt < 60_000) return;
-          lastUpdateCheckAt = now;
-          reg.update().catch(() => {});
-        };
-
-        window.addEventListener('online', checkForSwUpdate);
-        document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') {
-            checkForSwUpdate();
-          }
-        });
-      })
-      .catch(() => {});
+        })
+        .catch(() => {});
+    }
   }
 }
 

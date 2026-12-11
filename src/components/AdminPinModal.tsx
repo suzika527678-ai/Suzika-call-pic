@@ -48,7 +48,7 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
       onSuccess();
     } else {
       soundFX.playPop();
-      setError('ভুল পাসওয়ার্ড! সঠিক গোপন পাসকোড দিন।');
+      setError('Incorrect passcode! Please enter the secret Admin PIN.');
     }
   };
 
@@ -72,10 +72,10 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
         </div>
 
         <h3 className="font-display text-lg font-bold text-white mb-1">
-          অ্যাডমিন পাসকোড দিন
+          Enter Admin Passcode
         </h3>
         <p className="text-xs text-[#9da4b8] mb-4 leading-relaxed">
-          অ্যাডমিন প্যানেল সুরক্ষিত রাখা হয়েছে। ড্যাশবোর্ডে প্রবেশ করতে আপনার গোপন পাসকোড লিখুন:
+          The Admin Panel is protected. Enter your secret passcode to access the dashboard:
         </p>
 
         <form onSubmit={handleSubmit} className="space-y-3">
@@ -107,13 +107,13 @@ export const AdminPinModal: React.FC<AdminPinModalProps> = ({
               onClick={onClose}
               className="flex-1 py-2.5 rounded-xl bg-[#161a2b] border border-[#252a3d] text-xs font-semibold text-[#9da4b8] hover:text-white"
             >
-              বন্ধ করুন
+              Cancel
             </button>
             <button
               type="submit"
               className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white font-bold text-xs shadow-lg shadow-[#ff35bb]/30 hover:opacity-95"
             >
-              আনলক করুন
+              Unlock
             </button>
           </div>
         </form>

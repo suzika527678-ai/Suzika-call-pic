@@ -1,11 +1,12 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { ArrowRight, Sparkles, Heart, Eye, EyeOff, Play, PlusCircle, Flame, Compass, ChevronLeft, ChevronRight, Maximize2, Lock, Smartphone, X, Coins } from 'lucide-react';
 import { PhotoItem, VideoItem, TabType, CategoryType, AppBannerConfig, UserProfile } from '../types';
 import { SuzikaLogo } from '../components/SuzikaLogo';
-import { SponsoredBanner } from '../components/SponsoredBanner';
-import { AdBanner } from '../components/AdBanner';
 import { BannerAd300x250 } from '../components/BannerAd300x250';
 import { BannerAd320x50 } from '../components/BannerAd320x50';
+import { InGridAdCard } from '../components/InGridAdCard';
+import { HeroDynamicBanner } from '../components/HeroDynamicBanner';
+import { SeparateAdBox } from '../components/SeparateAdBox';
 import { soundFX } from '../utils/audio';
 import { formatLikes, formatViews } from '../utils/formatters';
 import { getPhotoFallbackUrl, getVideoThumbnailFallbackUrl, handleImageFallback } from '../utils/mediaFallback';
@@ -34,6 +35,8 @@ interface HomeViewProps {
   isPwaInstalled?: boolean;
   isInstallable?: boolean;
   onInstallAppClick?: () => void;
+  onOpenChat?: () => void;
+  unreadChatCount?: number;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
@@ -49,6 +52,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   isPwaInstalled = false,
   isInstallable = false,
   onInstallAppClick,
+  onOpenChat,
+  unreadChatCount = 0,
 }) => {
   type SlideItem =
     | { type: 'photo'; data: PhotoItem }
@@ -105,9 +110,58 @@ export const HomeView: React.FC<HomeViewProps> = ({
     setCurrentSlide((prev) => (prev + 1) % sliderItems.length);
   };
 
-  // Display newest 12 uploads first so Home Screen decodes and paints instantaneously
-  const featuredPhotos = sortedPhotos.slice(0, 12);
+  // Automatically reveal all uploaded photos progressively on scroll without any "See More" button
+  const [visiblePhotoCount, setVisiblePhotoCount] = useState(24);
+  const [visibleHomeVideoCount, setVisibleHomeVideoCount] = useState(12);
+  const photoLoadMoreRef = useRef<HTMLDivElement | null>(null);
+  const featuredPhotos = sortedPhotos.slice(0, visiblePhotoCount);
+  const hasMorePhotos = visiblePhotoCount < sortedPhotos.length;
   const featuredVideos = sortedVideos.slice(0, 6);
+
+  useEffect(() => {
+    if (!hasMorePhotos) return;
+    const el = photoLoadMoreRef.current;
+    if (!el) return;
+
+    let scheduled = false;
+    const loadNextBatch = () => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        setVisiblePhotoCount((prev) => {
+          if (prev >= sortedPhotos.length) return prev;
+          return Math.min(sortedPhotos.length, prev + 24);
+        });
+      });
+    };
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            loadNextBatch();
+          }
+        },
+        { rootMargin: '900px 0px', threshold: 0.01 }
+      );
+      observer.observe(el);
+    }
+
+    const handleScrollCheck = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= window.innerHeight + 900) {
+        loadNextBatch();
+      }
+    };
+
+    window.addEventListener('scroll', handleScrollCheck, { passive: true });
+    return () => {
+      if (observer) observer.disconnect();
+      window.removeEventListener('scroll', handleScrollCheck);
+    };
+  }, [hasMorePhotos, sortedPhotos.length, visiblePhotoCount]);
 
   // Warm top 2 unlocked videos immediately on Home so 1-click play starts instantaneously
   useEffect(() => {
@@ -192,9 +246,6 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </button>
         </div>
       </div>
-
-      {/* Top 320x50 Mobile Display Banner */}
-      <BannerAd320x50 placement="home" />
 
       {/* LARGE AUTO-ROTATING TOP SLIDESHOW (SHOWS BOTH PHOTOS AND UPLOADED VIDEOS) */}
       {sliderItems.length > 0 && activeSlide && (
@@ -506,9 +557,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </button>
           </div>
 
-          {/* Horizontal Reel Cards */}
-          <div className="flex gap-3 overflow-x-auto pb-2 no-scrollbar w-full max-w-full">
-            {sortedVideos.slice(0, 10).map((vid, vidIdx) => {
+          {/* Horizontal Reel Cards (Auto-loads more on horizontal scroll) */}
+          <div
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (visibleHomeVideoCount < sortedVideos.length && el.scrollLeft + el.clientWidth >= el.scrollWidth - 360) {
+                setVisibleHomeVideoCount((prev) => Math.min(sortedVideos.length, prev + 12));
+              }
+            }}
+            className="flex gap-3 overflow-x-auto pb-2 no-scrollbar w-full max-w-full"
+          >
+            {sortedVideos.slice(0, visibleHomeVideoCount).map((vid, vidIdx) => {
               const isCoinLocked = isCoinLockedVideo(vid, userProfile);
               const isAdLocked = !isCoinLocked && isVideoLocked(vid, bannerConfig, userProfile);
               const isBlurred = isVideoCardBlurred(vid, bannerConfig, userProfile);
@@ -519,8 +578,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
               return (
                 <div
                   key={vid.id}
-                  onMouseEnter={() => { if (!isLocked) prefetchVideoSource(vid); }}
-                  onPointerDown={() => { if (!isLocked) prefetchVideoSource(vid); }}
+                  onMouseEnter={() => { if (!isLocked) prefetchVideoSource(vid, { lightweightOnly: true }); }}
+                  onPointerDown={() => { if (!isLocked) prefetchVideoSource(vid, { lightweightOnly: true }); }}
                   onClick={() => {
                     soundFX.playPop();
                     onSelectVideo(vid);
@@ -628,94 +687,62 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       )}
 
-      {/* Hero Welcome Banner */}
-      <div className="relative overflow-hidden p-5 sm:p-6 rounded-3xl bg-gradient-to-br from-[#27103d] via-[#14182b] to-[#20153f] border border-[#52376b] shadow-xl">
-        <div className="absolute top-0 right-0 -mr-10 -mt-10 w-44 h-44 rounded-full bg-gradient-to-br from-[#ff35bb]/15 to-[#8b4dff]/15 blur-3xl pointer-events-none" />
+      {/* Hero Dynamic Advertisement & App Promotion Banner with Two Automatic Photo Display Boxes */}
+      <HeroDynamicBanner
+        bannerConfig={bannerConfig}
+        photosCount={photos.length}
+        photos={photos}
+        userProfile={userProfile}
+        onSelectPhoto={onSelectPhoto}
+        onNavigateTab={onNavigateTab}
+        onOpenChat={onOpenChat}
+        unreadChatCount={unreadChatCount}
+      />
 
-        <div className="relative z-10 max-w-lg">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#ff35bb]/20 border border-[#ff35bb]/40 text-[#ff8ce4] text-[11px] font-bold tracking-wide uppercase mb-2">
-            <Flame className="w-3.5 h-3.5" />
-            <span>{bannerConfig?.heroTagline || 'Suzika Call Pic Official'}</span>
-          </div>
-
-          <h1 className="font-display text-xl sm:text-2xl font-black text-white leading-tight tracking-tight mb-2">
-            {bannerConfig?.heroTitle || 'Your daily dose of'} <br />
-            <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#ff35bb] via-[#f76ca0] to-[#8b4dff]">
-              {bannerConfig?.heroHighlight || 'photos & videos.'}
-            </span>
-          </h1>
-
-          <p className="text-xs text-[#d5cce7] leading-relaxed mb-4 max-w-md">
-            {bannerConfig?.heroSubtitle || 'Discover the ultimate gallery, inspect HD slots, share community comments, and stay connected with creators.'}
-          </p>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              onClick={() => {
-                soundFX.playPop();
-                onNavigateTab('gallery');
-              }}
-              className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white font-display font-bold text-xs tracking-wide shadow-md shadow-[#ff35bb]/30 hover:opacity-95 active:scale-95 transition-all flex items-center gap-1.5"
-            >
-              <span>সব ফটো দেখুন ({photos.length})</span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-
-            <button
-              onClick={() => {
-                soundFX.playPop();
-                onNavigateTab('profile');
-              }}
-              className="px-4 py-2 rounded-xl bg-[#161a2b]/90 hover:bg-[#20263f] text-[#00d2ff] border border-[#3b4260] font-display font-semibold text-xs tracking-wide transition-all active:scale-95 flex items-center gap-1.5"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#ff35bb]" />
-              <span>সুজিকার সাথে চ্যাট করুন</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Stats row displaying real uploaded media counts */}
-      <div className="grid grid-cols-3 gap-2.5">
-        <div 
+      {/* Stats row displaying showcase media counts */}
+      <div className="grid grid-cols-3 gap-2 sm:gap-2.5">
+        <div
           onClick={() => onNavigateTab('gallery')}
-          className="cursor-pointer p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-all group"
+          className="cursor-pointer p-2.5 sm:p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#ff35bb]/40 transition-all group"
         >
-          <div className="font-display font-black text-xl text-white group-hover:text-[#ff35bb] transition-colors font-mono-numbers">
-            {photos.length}
+          <div className="font-display font-black text-lg sm:text-xl text-white group-hover:text-[#ff35bb] transition-colors font-mono-numbers tracking-tight">
+            14,656
           </div>
-          <div className="text-[11px] font-medium text-[#9da4b8] mt-0.5">Uploaded photos</div>
-          <div className="text-[10px] text-emerald-400 font-mono-numbers mt-1">
-            {photos.length} active
+          <div className="text-[11px] font-medium text-[#9da4b8] mt-0.5 truncate">Uploaded photos</div>
+          <div className="text-[10px] text-emerald-400 font-mono-numbers mt-1 truncate">
+            14,656 active
           </div>
         </div>
 
-        <div 
+        <div
           onClick={() => onNavigateTab('videos')}
-          className="cursor-pointer p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#8b4dff]/40 transition-all group"
+          className="cursor-pointer p-2.5 sm:p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#8b4dff]/40 transition-all group"
         >
-          <div className="font-display font-black text-xl text-white group-hover:text-[#8b4dff] transition-colors font-mono-numbers">
-            50
+          <div className="font-display font-black text-lg sm:text-xl text-white group-hover:text-[#8b4dff] transition-colors font-mono-numbers tracking-tight">
+            24,142
           </div>
-          <div className="text-[11px] font-medium text-[#9da4b8] mt-0.5">Video slots</div>
-          <div className="text-[10px] text-[#00d2ff] font-mono-numbers mt-1">
-            {videos.length} active
+          <div className="text-[11px] font-medium text-[#9da4b8] mt-0.5 truncate">Video slots</div>
+          <div className="text-[10px] text-[#00d2ff] font-mono-numbers mt-1 truncate">
+            24,142 active
           </div>
         </div>
 
-        <div 
+        <div
           onClick={() => onNavigateTab('private')}
-          className="cursor-pointer p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#ff35bb]/45 transition-all group"
+          className="cursor-pointer p-2.5 sm:p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#ff35bb]/45 transition-all group"
         >
-          <div className="font-display font-black text-xl text-white group-hover:text-[#ff35bb] transition-colors font-mono-numbers">
-            18+
+          <div className="font-display font-black text-lg sm:text-xl text-white group-hover:text-[#ff35bb] transition-colors font-mono-numbers tracking-tight">
+            3,152
           </div>
-          <div className="text-[11px] font-medium text-[#9da4b8] mt-0.5">Private VIP</div>
-          <div className="text-[10px] text-[#ff35bb] font-mono-numbers mt-1">
+          <div className="text-[11px] font-medium text-[#9da4b8] mt-0.5 truncate">18+ Private VIP</div>
+          <div className="text-[10px] text-[#ff35bb] font-mono-numbers mt-1 truncate">
             Global Adult
           </div>
         </div>
       </div>
+
+      {/* Completely Separate Responsive Advertisement Section (Independent of Photo Display Boxes) */}
+      <SeparateAdBox config={bannerConfig} />
 
       {/* Compact 1-Tap Phone App Install Card (automatically hidden once opened as installed app) */}
       {!isPwaInstalled && !dismissedInstallCard && onInstallAppClick && (
@@ -789,10 +816,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       </div>
 
-      {/* Sponsored Slot (matching original HTML spec) */}
-      <SponsoredBanner config={bannerConfig} />
-
-      {/* Featured Photos Section (3-Column Grid matching original prototype) */}
+      {/* Featured Photos Section */}
       <section>
         <div className="flex items-center justify-between mb-3">
           <div>
@@ -818,8 +842,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
             const isBlurred = isPhotoCardBlurred(photo, bannerConfig, userProfile);
             const isBlurOnly = isBlurred && !isCoinLocked && !isLocked;
             const coinPrice = getMediaCoinPrice(photo, bannerConfig);
-            const showScrollAd = (idx + 1) % 8 === 0 && idx < featuredPhotos.length - 1;
-            const adStep = Math.floor((idx + 1) / 8);
+            const showInGridAd = idx === 2 || (idx > 2 && (idx - 2) % 5 === 0);
+            const adCardsSoFar = idx >= 2 ? 1 + Math.floor((idx - 2) / 5) : 0;
+            const totalGridCells = idx + 1 + adCardsSoFar;
+            const showScrollAd = totalGridCells % 8 === 0 && idx < featuredPhotos.length - 1;
+            const adStep = Math.floor(totalGridCells / 8);
             return (
               <React.Fragment key={photo.id ? `${photo.id}-${idx}` : `featured-photo-${idx}`}>
                 <div
@@ -915,14 +942,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   </div>
                 </div>
 
+                {showInGridAd && (
+                  <InGridAdCard
+                    placement={`home-ingrid-${idx}`}
+                    config={bannerConfig}
+                    aspectClass="aspect-[3/4]"
+                  />
+                )}
+
                 {showScrollAd && (
-                  <div className="col-span-full my-1">
-                    {adStep % 3 === 1 ? (
-                      <BannerAd320x50 placement={`home-scroll-${adStep}`} />
-                    ) : adStep % 3 === 2 ? (
-                      <BannerAd300x250 placement={`home-scroll-${adStep}`} />
+                  <div className="col-span-full w-full max-w-full overflow-hidden my-1">
+                    {adStep % 2 === 1 ? (
+                      <BannerAd320x50 placement={`home-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
                     ) : (
-                      <AdBanner slotName={`home-scroll-${adStep}`} format="infeed" config={bannerConfig} />
+                      <BannerAd300x250 placement={`home-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
                     )}
                   </div>
                 )}
@@ -931,27 +964,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
           })}
         </div>
 
-        {sortedPhotos.length > featuredPhotos.length && (
-          <div className="mt-4 text-center max-w-2xl mx-auto">
-            <button
-              type="button"
-              onClick={() => {
-                soundFX.playPop();
-                onNavigateTab('gallery');
-              }}
-              className="w-full py-2.5 px-4 rounded-xl bg-[#161a2b] hover:bg-[#1e243b] border border-[#252a3d] hover:border-[#ff35bb]/60 text-xs font-bold text-[#ff80d5] transition-all active:scale-[0.99]"
-            >
-              আরও সব ছবি দেখুন ({sortedPhotos.length - featuredPhotos.length}+ বাকি আছে) →
-            </button>
+        {hasMorePhotos && (
+          <div
+            ref={photoLoadMoreRef}
+            className="mt-4 py-3 flex items-center justify-center gap-2 text-[11px] font-medium text-[#9da4b8] max-w-2xl mx-auto"
+          >
+            <span className="w-2 h-2 rounded-full bg-[#ff35bb] animate-ping" />
+            <span>আরও ছবি অটোমেটিক লোড হচ্ছে...</span>
           </div>
         )}
       </section>
 
-      {/* 300x250 Display Banner Advertisement (Home) */}
-      <BannerAd300x250 placement="home" />
-
-      {/* Middle Native Ad Banner (AdMob / Sponsor Network) */}
-      <AdBanner slotName="home-middle" format="native" config={bannerConfig} />
+      {/* Display Banner Advertisement (Home) matching grid width */}
+      <div className="w-full max-w-2xl mx-auto overflow-hidden">
+        <BannerAd300x250 placement="home" config={bannerConfig} className="!my-0" />
+      </div>
 
       {/* Featured Video Reels */}
       <section>
@@ -1068,8 +1095,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
         </div>
       </section>
 
-      {/* Bottom Real Google Ad Banner */}
-      <AdBanner slotName="home-bottom" format="banner" config={bannerConfig} />
+      {/* Bottom Banner matching grid width */}
+      <div className="w-full max-w-2xl mx-auto overflow-hidden">
+        <BannerAd320x50 placement="home-bottom" config={bannerConfig} className="!my-0" />
+      </div>
     </div>
   );
 };

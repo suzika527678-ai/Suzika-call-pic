@@ -20,6 +20,9 @@ export default defineConfig(({ command }) => {
       {
         name: 'upload-api-dev-middleware',
         configureServer(server) {
+          if (process.env.VITE_DEV_SERVER === '1') {
+            return;
+          }
           const uploadsDir = path.resolve(rootDir, 'public/uploads');
           const dataDir = path.resolve(rootDir, 'data');
           const mediaDbPath = path.join(dataDir, 'media_db.json');
@@ -817,23 +820,65 @@ export default defineConfig(({ command }) => {
               res.end('Method Not Allowed');
               return;
             }
-            const chunks: Buffer[] = [];
-            req.on('data', (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-            req.on('end', () => {
-              try {
-                const rawFilename = String(req.headers['x-filename'] || `media_${Date.now()}.mp4`);
-                const safeName = path.basename(rawFilename);
-                if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
-                const buffer = Buffer.concat(chunks);
-                fs.writeFileSync(path.join(uploadsDir, safeName), buffer);
-                mirrorToDistIfPresent(safeName, buffer);
-                res.setHeader('Content-Type', 'application/json');
-                res.end(JSON.stringify({ success: true, url: `/uploads/${safeName}` }));
-              } catch (e: any) {
+            try {
+              const rawFilename = String(req.headers['x-filename'] || `media_${Date.now()}.mp4`);
+              const safeName = path.basename(rawFilename).replace(/[^a-zA-Z0-9._-]/g, '_') || `media_${Date.now()}.mp4`;
+              if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+              const targetPath = path.join(uploadsDir, safeName);
+              const writeStream = fs.createWriteStream(targetPath);
+              let receivedBytes = 0;
+
+              req.on('data', (chunk: Buffer) => {
+                receivedBytes += chunk.length;
+              });
+
+              req.on('error', (e: any) => {
+                try { writeStream.destroy(); } catch {}
+                try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+                if (!res.headersSent) {
+                  res.statusCode = 500;
+                  res.end(JSON.stringify({ error: e?.message || 'Raw upload stream failed' }));
+                }
+              });
+
+              writeStream.on('error', (e: any) => {
+                try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+                if (!res.headersSent) {
+                  res.statusCode = 500;
+                  res.end(JSON.stringify({ error: e?.message || 'Disk write failed' }));
+                }
+              });
+
+              writeStream.on('finish', () => {
+                if (receivedBytes === 0) {
+                  try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+                  if (!res.headersSent) {
+                    res.statusCode = 400;
+                    res.end(JSON.stringify({ error: 'Empty file payload' }));
+                  }
+                  return;
+                }
+                try {
+                  const distDir = path.resolve(rootDir, 'dist');
+                  if (fs.existsSync(distDir)) {
+                    const distUploads = path.join(distDir, 'uploads');
+                    if (!fs.existsSync(distUploads)) fs.mkdirSync(distUploads, { recursive: true });
+                    fs.copyFileSync(targetPath, path.join(distUploads, safeName));
+                  }
+                } catch {}
+                if (!res.headersSent) {
+                  res.setHeader('Content-Type', 'application/json');
+                  res.end(JSON.stringify({ success: true, url: `/uploads/${safeName}`, sizeBytes: receivedBytes }));
+                }
+              });
+
+              req.pipe(writeStream);
+            } catch (e: any) {
+              if (!res.headersSent) {
                 res.statusCode = 500;
                 res.end(JSON.stringify({ error: e?.message || 'Raw upload failed' }));
               }
-            });
+            }
           });
 
           server.middlewares.use('/api/upload-media', (req, res) => {
@@ -865,6 +910,130 @@ export default defineConfig(({ command }) => {
           });
 
           let devFeedCache: { ts: number; data: any } | null = null;
+
+          server.middlewares.use('/api/health', (_req, res) => {
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.setHeader('Cache-Control', 'no-store');
+            res.end(JSON.stringify({
+              status: 'ok',
+              name: 'SUZIKA Call Pic',
+              version: '1.0.0',
+              timestamp: new Date().toISOString(),
+            }));
+          });
+
+          server.middlewares.use('/api/smart-chat/ai-reply', (req, res) => {
+            if (req.method !== 'POST') {
+              res.statusCode = 405;
+              res.setHeader('Content-Type', 'application/json');
+              res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+              return;
+            }
+            const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            let aborted = false;
+            req.on('data', (chunk: Buffer) => {
+              totalBytes += chunk.length;
+              if (totalBytes > 5 * 1024 * 1024) {
+                aborted = true;
+                res.statusCode = 413;
+                res.setHeader('Content-Type', 'application/json');
+                res.end(JSON.stringify({ error: 'Payload too large' }));
+                req.destroy();
+                return;
+              }
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            });
+            req.on('end', async () => {
+              if (aborted) return;
+              try {
+                const rawBody = Buffer.concat(chunks).toString('utf-8');
+                const parsed = rawBody ? JSON.parse(rawBody) : {};
+                const { generateSuzikaAiReply } = await import('./src/server/suzikaAiReply.ts');
+                const result = await generateSuzikaAiReply({
+                  message: String(parsed?.message || ''),
+                  userName: String(parsed?.userName || ''),
+                  imageDataUrl: typeof parsed?.imageDataUrl === 'string' ? parsed.imageDataUrl : undefined,
+                  officialName: typeof parsed?.officialName === 'string' ? parsed.officialName : undefined,
+                  personaPrompt: typeof parsed?.personaPrompt === 'string' ? parsed.personaPrompt : undefined,
+                  history: Array.isArray(parsed?.history) ? parsed.history : [],
+                  appContext: parsed?.appContext && typeof parsed.appContext === 'object' ? parsed.appContext : undefined,
+                });
+                res.statusCode = 200;
+                res.setHeader('Content-Type', 'application/json');
+                res.setHeader('Cache-Control', 'no-store');
+                res.end(JSON.stringify(result));
+              } catch (err: any) {
+                const status = typeof err?.statusCode === 'number' ? err.statusCode : 500;
+                res.statusCode = status;
+                res.setHeader('Content-Type', 'application/json');
+                res.setHeader('Cache-Control', 'no-store');
+                res.end(JSON.stringify({ error: err?.message || 'AI reply failed' }));
+              }
+            });
+          });
+
+          server.middlewares.use('/api/proxy-image', async (req, res) => {
+            try {
+              const reqUrl = new URL(req.url || '', 'http://localhost');
+              const rawUrl = String(reqUrl.searchParams.get('url') || '').trim();
+              if (!rawUrl) {
+                res.statusCode = 400;
+                res.end('Missing url');
+                return;
+              }
+              const parsed = new URL(rawUrl);
+              if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+                res.statusCode = 400;
+                res.end('Unsupported protocol');
+                return;
+              }
+              const host = parsed.hostname.toLowerCase();
+              if (
+                host === 'localhost' ||
+                host === '::1' ||
+                host.startsWith('127.') ||
+                host.startsWith('10.') ||
+                host.startsWith('192.168.') ||
+                host.startsWith('169.254.') ||
+                /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+              ) {
+                res.statusCode = 403;
+                res.end('Forbidden host');
+                return;
+              }
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 12000);
+              const upstream = await fetch(parsed.toString(), { signal: controller.signal });
+              clearTimeout(timer);
+              if (!upstream.ok) {
+                res.statusCode = upstream.status;
+                res.end('Upstream error');
+                return;
+              }
+              const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+              if (!ct.startsWith('image/')) {
+                res.statusCode = 415;
+                res.end('Not an image');
+                return;
+              }
+              const ab = await upstream.arrayBuffer();
+              if (ab.byteLength > 25 * 1024 * 1024) {
+                res.statusCode = 413;
+                res.end('Image too large');
+                return;
+              }
+              res.statusCode = 200;
+              res.setHeader('Content-Type', ct);
+              res.setHeader('Cache-Control', 'public, max-age=3600');
+              res.setHeader('Content-Length', ab.byteLength);
+              res.end(Buffer.from(ab));
+            } catch {
+              res.statusCode = 502;
+              res.end('Image proxy failed');
+            }
+          });
 
           server.middlewares.use('/api/og-preview/', async (req, res) => {
             try {
@@ -1268,11 +1437,30 @@ export default defineConfig(({ command }) => {
           });
         },
         transformIndexHtml(html, ctx) {
-          const reqUrl = ctx?.originalUrl || ctx?.path || '/';
+          const reqUrl = (ctx?.originalUrl || ctx?.path || '/').split('?')[0];
           const sMatch = reqUrl.match(/^\/s\/([a-zA-Z0-9._-]+)/);
           const escapeAttr = (s: string) =>
             s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
           const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+          const publicOrigin =
+            !envOrigin || envOrigin.includes('ais-dev-') || envOrigin.includes('ais-pre-')
+              ? 'https://suzikacallpic-live.web.app'
+              : envOrigin;
+
+          if (reqUrl === '/imo' || reqUrl === '/imo/') {
+            const imoUrl = `${publicOrigin}/imo`;
+            const imoImg = `${publicOrigin}/link-preview-imo.jpg`;
+            return html
+              .replace(/<!-- CANONICAL_TAG -->|<link rel="canonical" href="[^"]*" \/>/, `<link rel="canonical" href="${imoUrl}" />`)
+              .replace(/<meta property="og:url" content="[^"]*" \/>/, `<meta property="og:url" content="${imoUrl}" />`)
+              .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${imoImg}" />`)
+              .replace(/<meta property="og:image" content="[^"]*" \/>/, `<meta property="og:image" content="${imoImg}" />`)
+              .replace(/<meta property="og:image:secure_url" content="[^"]*" \/>/, `<meta property="og:image:secure_url" content="${imoImg}" />`)
+              .replace(/<meta property="og:image:width" content="[^"]*" \/>/, `<meta property="og:image:width" content="1200" />`)
+              .replace(/<meta property="og:image:height" content="[^"]*" \/>/, `<meta property="og:image:height" content="630" />`)
+              .replace(/<meta name="twitter:image" content="[^"]*" \/>/, `<meta name="twitter:image" content="${imoImg}" />`)
+              .replace(/"image":\s*"[^"]*"/, `"image": "${imoImg}"`);
+          }
 
           if (sMatch && sMatch[1]) {
             const safeId = decodeURIComponent(sMatch[1]);
@@ -1318,7 +1506,7 @@ export default defineConfig(({ command }) => {
           }
 
           if (!envOrigin || envOrigin.includes('ais-dev-')) return html;
-          const ogImageAbs = `${envOrigin}/link-preview-v4.jpg`;
+          const ogImageAbs = `${envOrigin}/link-preview-v5.jpg`;
           return html
             .replace('<!-- CANONICAL_TAG -->', `<link rel="canonical" href="${envOrigin}/" />`)
             .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${ogImageAbs}" />`)
@@ -1398,12 +1586,12 @@ export default defineConfig(({ command }) => {
                 } catch {}
               }
               if (!publicOrigin || publicOrigin.includes('ais-dev-') || publicOrigin.includes('ais-pre-')) {
-                publicOrigin = 'https://suzika-call-pic.web.app';
+                publicOrigin = 'https://suzikacallpic-live.web.app';
               }
 
-              const distPreviewPath = path.resolve(rootDir, 'dist/link-preview-v4.jpg');
+              const distPreviewPath = path.resolve(rootDir, 'dist/link-preview-v5.jpg');
               const distIndexPath = path.resolve(rootDir, 'dist/index.html');
-              let finalOgImageUrl = `${publicOrigin}/link-preview-v4.jpg?v=${ver}`;
+              let finalOgImageUrl = `${publicOrigin}/link-preview-v5.jpg?v=${ver}`;
 
               if (imgUrl.startsWith('data:image/')) {
                 const m = imgUrl.match(/^data:image\/([a-zA-Z0-9.+-]+);base64,(.+)$/);
@@ -1426,6 +1614,8 @@ export default defineConfig(({ command }) => {
                   s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
                 const safeImg = escapeAttr(finalOgImageUrl);
                 html = html
+                  .replace(/<!-- CANONICAL_TAG -->|<link rel="canonical" href="[^"]*" \/>/, `<link rel="canonical" href="${escapeAttr(`${publicOrigin}/`)}" />`)
+                  .replace(/<meta property="og:url" content="[^"]*" \/>/, `<meta property="og:url" content="${escapeAttr(`${publicOrigin}/`)}" />`)
                   .replace(/<meta property="og:updated_time" content="[^"]*" \/>/, `<meta property="og:updated_time" content="${updatedIso}" />`)
                   .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${safeImg}" />`)
                   .replace(/<meta property="og:image" content="[^"]*" \/>/, `<meta property="og:image" content="${safeImg}" />`)
@@ -1451,8 +1641,41 @@ export default defineConfig(({ command }) => {
               }
             }
 
-            // Generate per-link static HTML & OG images under dist/s/<id>/index.html for Firebase Hosting
+            // Generate static IMO-optimized share HTML (dist/imo.html) with 1200x630 landscape preview & matching og:url
             const distIndexPath = path.resolve(rootDir, 'dist/index.html');
+            if (fs.existsSync(distIndexPath)) {
+              const baseHtml = fs.readFileSync(distIndexPath, 'utf-8');
+              let imoOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+              if (!imoOrigin || imoOrigin.includes('ais-dev-') || imoOrigin.includes('ais-pre-')) {
+                try {
+                  if (banner?.customShareUrl) {
+                    const u = new URL(String(banner.customShareUrl).trim());
+                    if (u.origin && !u.origin.includes('ais-dev-') && !u.origin.includes('ais-pre-')) {
+                      imoOrigin = u.origin;
+                    }
+                  }
+                } catch {}
+              }
+              if (!imoOrigin || imoOrigin.includes('ais-dev-') || imoOrigin.includes('ais-pre-')) {
+                imoOrigin = 'https://suzikacallpic-live.web.app';
+              }
+              const imoUrl = `${imoOrigin}/imo`;
+              const imoImgUrl = `${imoOrigin}/link-preview-imo.jpg`;
+              const imoHtml = baseHtml
+                .replace(/<!-- CANONICAL_TAG -->|<link rel="canonical" href="[^"]*" \/>/, `<link rel="canonical" href="${imoUrl}" />`)
+                .replace(/<meta property="og:url" content="[^"]*" \/>/, `<meta property="og:url" content="${imoUrl}" />`)
+                .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${imoImgUrl}" />`)
+                .replace(/<meta property="og:image" content="[^"]*" \/>/, `<meta property="og:image" content="${imoImgUrl}" />`)
+                .replace(/<meta property="og:image:secure_url" content="[^"]*" \/>/, `<meta property="og:image:secure_url" content="${imoImgUrl}" />`)
+                .replace(/<meta property="og:image:width" content="[^"]*" \/>/, `<meta property="og:image:width" content="1200" />`)
+                .replace(/<meta property="og:image:height" content="[^"]*" \/>/, `<meta property="og:image:height" content="630" />`)
+                .replace(/<meta name="twitter:image" content="[^"]*" \/>/, `<meta name="twitter:image" content="${imoImgUrl}" />`)
+                .replace(/"image":\s*"[^"]*"/, `"image": "${imoImgUrl}"`);
+              fs.writeFileSync(path.resolve(rootDir, 'dist/imo.html'), imoHtml, 'utf-8');
+              console.log(`[SUZIKA Build] Generated dedicated IMO preview page -> ${imoUrl} (${imoImgUrl})`);
+            }
+
+            // Generate per-link static HTML & OG images under dist/s/<id>/index.html for Firebase Hosting
             if (fs.existsSync(distIndexPath)) {
               const baseHtml = fs.readFileSync(distIndexPath, 'utf-8');
               const variantMap = new Map<string, any>();
@@ -1509,7 +1732,7 @@ export default defineConfig(({ command }) => {
                 } catch {}
               }
               if (!publicOrigin || publicOrigin.includes('ais-dev-') || publicOrigin.includes('ais-pre-')) {
-                publicOrigin = 'https://suzika-call-pic.web.app';
+                publicOrigin = 'https://suzikacallpic-live.web.app';
               }
               const escapeAttr = (s: string) =>
                 s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1518,7 +1741,7 @@ export default defineConfig(({ command }) => {
                 const safeId = String(vid).replace(/[^a-zA-Z0-9._-]/g, '');
                 if (!safeId) continue;
                 const vImg = String(v?.imageUrl || '').trim();
-                let ogUrl = `${publicOrigin}/link-preview-v4.jpg`;
+                let ogUrl = `${publicOrigin}/link-preview-v5.jpg`;
                 if (vImg.startsWith('data:image/')) {
                   const m = vImg.match(/^data:image\/([a-zA-Z0-9.+-]+);base64,(.+)$/);
                   if (m) {
@@ -1535,6 +1758,7 @@ export default defineConfig(({ command }) => {
                 const safeImg = escapeAttr(ogUrl);
                 let vHtml = baseHtml
                   .replace(/<!-- CANONICAL_TAG -->|<link rel="canonical" href="[^"]*" \/>/, `<link rel="canonical" href="${escapeAttr(`${publicOrigin}/s/${safeId}`)}" />`)
+                  .replace(/<meta property="og:url" content="[^"]*" \/>/, `<meta property="og:url" content="${escapeAttr(`${publicOrigin}/s/${safeId}`)}" />`)
                   .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${safeImg}" />`)
                   .replace(/<meta property="og:image" content="[^"]*" \/>/, `<meta property="og:image" content="${safeImg}" />`)
                   .replace(/<meta property="og:image:secure_url" content="[^"]*" \/>/, `<meta property="og:image:secure_url" content="${safeImg}" />`)

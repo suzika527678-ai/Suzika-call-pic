@@ -1,4 +1,4 @@
-import { db, doc, getDoc, setDoc, deleteDoc, firebaseConfig } from '../firebase';
+import { db, auth, doc, getDoc, setDoc, deleteDoc, firebaseConfig } from '../firebase';
 import { getLocalVideoBlob, saveLocalVideoBlob } from './videoStorage';
 
 /**
@@ -10,7 +10,7 @@ import { getLocalVideoBlob, saveLocalVideoBlob } from './videoStorage';
 const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents`;
 
 export const CHUNK_RAW_BYTES = 680 * 1024; // 680 KB binary -> ~906 KB base64 (safely < 1 MiB Firestore doc limit)
-export const MAX_CLOUD_VIDEO_BYTES = 40 * 1024 * 1024; // 40 MB max per cloud-chunked video
+export const MAX_CLOUD_VIDEO_BYTES = 500 * 1024 * 1024; // 500 MB max per long/large cloud video
 
 // In-memory LRU video cache so repeated or prefetched video opens are 0ms
 const MAX_MEMORY_VIDEOS = 20;
@@ -59,36 +59,51 @@ export function setCachedMemoryVideoBlob(videoId: string, blob: Blob): string {
 let backendStreamProbePromise: Promise<boolean> | null = null;
 let cachedBackendAvailable: boolean | null = null;
 
+function isStaticFirebaseHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname || '';
+  return host.endsWith('.web.app') || host.endsWith('.firebaseapp.com');
+}
+
 export function isBackendStreamAvailable(): Promise<boolean> {
   if (typeof window === 'undefined' || typeof fetch === 'undefined') {
     cachedBackendAvailable = false;
     return Promise.resolve(false);
   }
-  const host = window.location.hostname || '';
-  if (host.endsWith('.web.app') || host.endsWith('.firebaseapp.com')) {
+  if (isStaticFirebaseHost()) {
     cachedBackendAvailable = false;
     backendStreamProbePromise = Promise.resolve(false);
     return backendStreamProbePromise;
+  }
+  if (cachedBackendAvailable !== null) {
+    return Promise.resolve(cachedBackendAvailable);
   }
   if (backendStreamProbePromise) return backendStreamProbePromise;
 
   backendStreamProbePromise = (async () => {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? window.setTimeout(() => controller.abort(), 700) : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), 2200) : null;
     try {
       const res = await fetch('/api/health', {
         cache: 'no-store',
         signal: controller?.signal,
       });
       const ct = (res.headers.get('content-type') || '').toLowerCase();
-      const ok = res.ok && ct.includes('application/json');
-      cachedBackendAvailable = ok;
-      return ok;
+      if (res.ok && ct.includes('application/json')) {
+        cachedBackendAvailable = true;
+        return true;
+      }
+      if (res.status === 404 || ct.includes('text/html')) {
+        cachedBackendAvailable = false;
+        return false;
+      }
+      return false;
     } catch {
-      cachedBackendAvailable = false;
+      // Never lock cachedBackendAvailable = false on a transient cold-boot timeout
       return false;
     } finally {
       if (timer !== null) window.clearTimeout(timer);
+      backendStreamProbePromise = null;
     }
   })();
 
@@ -204,17 +219,25 @@ export async function saveDocToFirestoreReliable(
     return { ok: false, quotaExceeded: true, error: sdkErrorMsg || 'Quota exceeded' };
   }
 
-  // Fallback: Direct Firestore REST PATCH
+  // Fallback: Direct Firestore REST PATCH (forwards Firebase Auth ID Token when signed in)
   if (typeof fetch !== 'undefined') {
     const url = `${FIRESTORE_REST_BASE}/${collectionPath}/${encodeURIComponent(docId)}`;
     const body = JSON.stringify({ fields: encodeFirestoreFields(data) });
+    let idToken = '';
+    try {
+      if (auth.currentUser) {
+        idToken = await auth.currentUser.getIdToken();
+      }
+    } catch {}
     for (let attempt = 0; attempt < 2; attempt++) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller ? window.setTimeout(() => controller.abort(), 7000) : null;
       try {
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (idToken) headers.Authorization = `Bearer ${idToken}`;
         const res = await fetch(url, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           cache: 'no-store',
           body,
           signal: controller?.signal,
@@ -360,6 +383,9 @@ export async function fetchAllMediaPaginatedFromFirestore<T = Record<string, any
 
 export function isStreamingVideoReadySync(): 'backend' | 'sw' | 'none' {
   if (cachedBackendAvailable === true) return 'backend';
+  if (typeof window !== 'undefined' && !isStaticFirebaseHost() && cachedBackendAvailable !== false) {
+    return 'backend';
+  }
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
     return 'sw';
   }
@@ -368,21 +394,29 @@ export function isStreamingVideoReadySync(): 'backend' | 'sw' | 'none' {
 
 export async function isStreamingVideoReady(): Promise<'backend' | 'sw' | 'none'> {
   if (await isBackendStreamAvailable()) return 'backend';
-  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
-    try {
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller ? window.setTimeout(() => controller.abort(), 400) : null;
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    if (!navigator.serviceWorker.controller) {
+      await Promise.race([
+        navigator.serviceWorker.ready.catch(() => null),
+        new Promise((r) => setTimeout(r, 700)),
+      ]);
+    }
+    if (navigator.serviceWorker.controller) {
       try {
-        const res = await fetch('/api/sw-video-ping', { cache: 'no-store', signal: controller?.signal });
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (res.ok && ct.includes('application/json')) {
-          const data = await res.json();
-          if (data?.swStream) return 'sw';
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? window.setTimeout(() => controller.abort(), 400) : null;
+        try {
+          const res = await fetch('/api/sw-video-ping', { cache: 'no-store', signal: controller?.signal });
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && ct.includes('application/json')) {
+            const data = await res.json();
+            if (data?.swStream) return 'sw';
+          }
+        } finally {
+          if (timer !== null) window.clearTimeout(timer);
         }
-      } finally {
-        if (timer !== null) window.clearTimeout(timer);
-      }
-    } catch {}
+      } catch {}
+    }
   }
   return 'none';
 }
@@ -395,24 +429,34 @@ async function writeFirestoreDocFast(
 ): Promise<void> {
   const url = `${FIRESTORE_REST_BASE}/${collectionName}/${encodeURIComponent(docId)}`;
   const body = JSON.stringify({ fields: restFields });
+  let lastStatus = 0;
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), 14000) : null;
     try {
       const res = await fetch(url, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body,
+        signal: controller?.signal,
       });
       if (res.ok) return;
+      lastStatus = res.status;
       if (res.status >= 400 && res.status < 500 && res.status !== 429) {
         break;
       }
     } catch {
-      // Retry once after short backoff
+      // Retry with backoff on transient network blips
+    } finally {
+      if (timer !== null) window.clearTimeout(timer);
     }
-    if (attempt === 0) {
-      await new Promise((r) => setTimeout(r, 220));
-    }
+    const backoffMs = 300 * Math.pow(2, attempt);
+    await new Promise((r) => setTimeout(r, backoffMs));
+  }
+
+  if (lastStatus === 429) {
+    throw new Error('Firestore কোটা সাময়িকভাবে পূর্ণ (429)। ডাইরেক্ট ভিডিও লিংক বা একটু পরে চেষ্টা করুন।');
   }
 
   // Fallback to Firestore Web SDK if REST call failed
@@ -461,6 +505,10 @@ async function readFirestoreDocFast(
 
 export async function fetchBannerConfigFromFirestore(): Promise<Record<string, any> | null> {
   return readFirestoreDocFast('settings', 'bannerConfig');
+}
+
+export async function fetchFeaturedAppLinkFromFirestore(): Promise<Record<string, any> | null> {
+  return readFirestoreDocFast('settings', 'featuredAppLink');
 }
 
 export interface CloudVideoUploadResult {
@@ -555,18 +603,42 @@ export async function uploadVideoToFirestoreChunks(
 
   if (fileOrBlob.size > MAX_CLOUD_VIDEO_BYTES) {
     throw new Error(
-      `ভিডিও সাইজ ${(fileOrBlob.size / (1024 * 1024)).toFixed(1)} MB, যা ক্লাউড স্টোরেজের সর্বোচ্চ সীমা (40 MB) ছাড়িয়ে গেছে। ছোট ক্লিপ বা YouTube লিংক দিন।`
+      `ভিডিও সাইজ ${(fileOrBlob.size / (1024 * 1024)).toFixed(1)} MB, যা সর্বোচ্চ সীমা (500 MB) ছাড়িয়ে গেছে।`
     );
   }
 
   const { ext, mimeType } = detectVideoExtension(fileOrBlob, originalName);
   const totalChunks = Math.ceil(fileOrBlob.size / CHUNK_RAW_BYTES);
+  const sizeMb = (fileOrBlob.size / (1024 * 1024)).toFixed(1);
 
-  onProgress?.(5, `ক্লাউডে পাঠানো হচ্ছে (${totalChunks} খণ্ড)...`);
+  onProgress?.(4, `ক্লাউডে পাঠানো হচ্ছে (${sizeMb} MB · ${totalChunks} খণ্ড)...`);
+
+  // If Express backend is active, stream raw video file onto server disk in background so users stream instantly at full speed
+  let rawServerUrl: string | null = null;
+  const backendWarmPromise = (async () => {
+    try {
+      if (await isBackendStreamAvailable()) {
+        const res = await fetch('/api/upload-raw', {
+          method: 'POST',
+          headers: {
+            'x-filename': `stream_${videoId}.${ext}`,
+            'Content-Type': mimeType,
+          },
+          body: fileOrBlob,
+        });
+        if (res.ok) {
+          const data = await res.json().catch(() => null);
+          if (data?.url) rawServerUrl = String(data.url);
+        }
+      }
+    } catch {}
+  })();
 
   let nextChunkIdx = 0;
   let completedChunks = 0;
-  const workers = Math.min(Math.max(1, chunkConcurrency), totalChunks);
+  // Scale up parallel HTTP/2 upload workers for large/long videos (up to 8 concurrent workers)
+  const effectiveConcurrency = totalChunks >= 30 ? Math.max(chunkConcurrency, 8) : chunkConcurrency;
+  const workers = Math.min(Math.max(1, effectiveConcurrency), totalChunks);
 
   const runChunkWorker = async () => {
     while (true) {
@@ -599,38 +671,55 @@ export async function uploadVideoToFirestoreChunks(
 
       completedChunks++;
       const pct = Math.min(95, Math.round((completedChunks / totalChunks) * 88) + 6);
-      onProgress?.(pct, `ক্লাউডে সেভ হচ্ছে (${completedChunks}/${totalChunks})...`);
+      onProgress?.(pct, `ক্লাউডে সেভ হচ্ছে (${completedChunks}/${totalChunks} খণ্ড)...`);
     }
   };
 
-  await Promise.all(Array.from({ length: workers }, () => runChunkWorker()));
+  try {
+    await Promise.all(Array.from({ length: workers }, () => runChunkWorker()));
 
-  const nowMs = Date.now();
-  await writeFirestoreDocFast(
-    'videoFiles',
-    videoId,
-    {
-      videoId: { stringValue: videoId },
-      totalChunks: { integerValue: String(totalChunks) },
-      sizeBytes: { integerValue: String(fileOrBlob.size) },
-      mimeType: { stringValue: mimeType },
-      ext: { stringValue: ext },
-      updatedAt: { integerValue: String(nowMs) },
-    },
-    {
+    const nowMs = Date.now();
+    await writeFirestoreDocFast(
+      'videoFiles',
       videoId,
-      totalChunks,
-      sizeBytes: fileOrBlob.size,
-      mimeType,
-      ext,
-      updatedAt: nowMs,
+      {
+        videoId: { stringValue: videoId },
+        totalChunks: { integerValue: String(totalChunks) },
+        sizeBytes: { integerValue: String(fileOrBlob.size) },
+        mimeType: { stringValue: mimeType },
+        ext: { stringValue: ext },
+        updatedAt: { integerValue: String(nowMs) },
+      },
+      {
+        videoId,
+        totalChunks,
+        sizeBytes: fileOrBlob.size,
+        mimeType,
+        ext,
+        updatedAt: nowMs,
+      }
+    );
+  } catch (cloudErr) {
+    // Wait for raw backend upload if running; if backend succeeded, use persistent /uploads/ URL without losing the big video!
+    await backendWarmPromise;
+    if (rawServerUrl) {
+      setCachedMemoryVideoBlob(videoId, fileOrBlob);
+      onProgress?.(100, `সার্ভারে সরাসরি সংরক্ষিত হয়েছে (${sizeMb} MB)!`);
+      return {
+        streamUrl: rawServerUrl,
+        totalChunks: 0,
+        sizeBytes: fileOrBlob.size,
+        mimeType,
+        ext,
+      };
     }
-  );
+    throw cloudErr;
+  }
 
-  // Cache immediately in memory so admin/uploader gets 0ms instant playback
+  // Cache immediately in memory (zero-copy ObjectURL) so uploader gets 0ms playback
   setCachedMemoryVideoBlob(videoId, fileOrBlob);
 
-  onProgress?.(100, 'ক্লাউড স্টোরেজে স্থায়ীভাবে সংরক্ষিত হয়েছে!');
+  onProgress?.(100, `স্থায়ীভাবে ক্লাউডে সংরক্ষিত হয়েছে (${sizeMb} MB)!`);
 
   return {
     streamUrl: `/api/video-stream/${videoId}.${ext}`,
@@ -665,7 +754,7 @@ export async function fetchVideoBlobFromFirestoreChunks(videoId: string): Promis
       const parts: Uint8Array[] = new Array(totalChunks);
       let nextIdx = 0;
       let aborted = false;
-      const workerCount = Math.min(12, totalChunks);
+      const workerCount = Math.min(16, totalChunks);
 
       const worker = async () => {
         while (!aborted) {
@@ -702,17 +791,24 @@ export async function fetchVideoBlobFromFirestoreChunks(videoId: string): Promis
   return downloadPromise;
 }
 
+const prefetchedVideoIds = new Set<string>();
+
 /**
  * Pre-warm a video source in background when user hovers/presses on a video card
  * so clicking opens an already-cached or already-downloading video!
  */
 export function prefetchVideoSource(
-  video?: { id?: string; videoUrl?: string; isCloudChunked?: boolean } | null,
+  video?: { id?: string; videoUrl?: string; isCloudChunked?: boolean; fileSizeBytes?: number } | null,
   options?: { lightweightOnly?: boolean }
 ): void {
   if (!video || !video.id) return;
   const videoId = video.id;
   if (memoryVideoCache.has(videoId) || inFlightVideoDownloads.has(videoId)) return;
+
+  const isLightweight = Boolean(options?.lightweightOnly);
+  const prefetchKey = `${videoId}:${isLightweight ? 'light' : 'full'}`;
+  if (prefetchedVideoIds.has(prefetchKey)) return;
+  prefetchedVideoIds.add(prefetchKey);
 
   const rawUrl = (video.videoUrl || '').trim();
   const streamId = extractStreamVideoId(rawUrl);
@@ -727,12 +823,13 @@ export function prefetchVideoSource(
       return;
     }
     const resolvedId = streamId || videoId;
-    if (streamMode === 'backend') {
-      const targetStreamUrl = streamId ? rawUrl : `/api/video-stream/${videoId}.mp4`;
-      fetch(targetStreamUrl, { method: 'HEAD' }).catch(() => {});
-    } else if (streamMode === 'sw') {
-      fetch(`/api/video-prefetch/${resolvedId}.mp4`).catch(() => {});
-    } else if (!options?.lightweightOnly) {
+    const fullQuery = isLightweight ? '' : '?full=1';
+    if (streamMode === 'backend' || streamMode === 'sw') {
+      fetch(`/api/video-prefetch/${encodeURIComponent(resolvedId)}.mp4${fullQuery}`).catch(() => {});
+      return;
+    }
+    // Only when neither backend nor Service Worker streaming is available, pre-assemble blob in browser
+    if (!isLightweight && (!video.fileSizeBytes || video.fileSizeBytes <= 35 * 1024 * 1024)) {
       fetchVideoBlobFromFirestoreChunks(resolvedId).catch(() => {});
     }
   }).catch(() => {});

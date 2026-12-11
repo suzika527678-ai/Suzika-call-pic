@@ -160,11 +160,15 @@ export function extractVideoMeta(
 
     const getFormattedDuration = () => {
       const raw = Number.isFinite(video.duration) && video.duration > 0 ? Math.round(video.duration) : 30;
-      const mins = Math.floor(raw / 60);
+      const hrs = Math.floor(raw / 3600);
+      const mins = Math.floor((raw % 3600) / 60);
       const secs = raw % 60;
+      const durationStr = hrs > 0
+        ? `${hrs}:${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}`
+        : `${mins}:${secs < 10 ? '0' : ''}${secs}`;
       return {
         durationSec: raw,
-        durationStr: `${mins}:${secs < 10 ? '0' : ''}${secs}`,
+        durationStr,
       };
     };
 

@@ -22,21 +22,33 @@ import {
   Edit2,
   Camera,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  Users,
+  Radio,
+  Link2,
+  Plus
 } from 'lucide-react';
-import { UserProfile, AdminMessage, AppBannerConfig } from '../types';
+import { UserProfile, AdminMessage, AppBannerConfig, FeaturedAppLinkConfig } from '../types';
 import { soundFX } from '../utils/audio';
 import { AdBanner } from '../components/AdBanner';
 import { compressImageFile } from '../utils/imageCompressor';
 import { copyToClipboard } from '../utils/clipboard';
-import { shareAppWithLogo, downloadShareLogoCard, buildPublicShareUrl } from '../utils/share';
+import { shareAppWithLogo, downloadShareLogoCard, buildPublicShareUrl, buildImoShareUrl } from '../utils/share';
 import { LoginModal } from '../components/LoginModal';
+import { normalizeTelegramOrWebUrl } from '../components/AdminTelegramLinksManager';
+import { FeaturedAppLinkCard } from '../components/FeaturedAppLinkCard';
+import { StoredDeviceBoundAccount, UserLoginResult } from '../utils/deviceAccountGuard';
 
 interface ProfileViewProps {
   userProfile: UserProfile;
   onUpdateProfile: (updated: Partial<UserProfile>) => void;
-  onUserLogin?: (name: string, phone: string, avatarUrl?: string) => void;
+  onUserLogin?: (
+    name: string,
+    phone: string,
+    avatarUrl?: string
+  ) => UserLoginResult | void | Promise<UserLoginResult | void>;
   onUserLogout?: () => void;
+  boundAccountHint?: StoredDeviceBoundAccount | null;
   adminMessages: AdminMessage[];
   onSendMessageToAdmin: (text: string, category: 'General' | 'Photo Request' | 'Video Upload' | 'Sponsorship' | 'Bug Report') => void;
   viewMode: 'mobile' | 'wide';
@@ -48,10 +60,13 @@ interface ProfileViewProps {
   videoLikesCount: number;
   onNavigateToAdmin: () => void;
   bannerConfig?: AppBannerConfig;
+  featuredAppLink?: FeaturedAppLinkConfig;
   isAdmin?: boolean;
   isPwaInstalled?: boolean;
   onOpenInstallModal?: () => void;
   onRequireLogin?: (reasonBn: string, onAfterLogin?: () => void) => boolean;
+  onManageTelegramLinks?: () => void;
+  onManageFeaturedAppLink?: () => void;
 }
 
 export const ProfileView: React.FC<ProfileViewProps> = ({
@@ -59,6 +74,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onUpdateProfile,
   onUserLogin,
   onUserLogout,
+  boundAccountHint = null,
   adminMessages,
   onSendMessageToAdmin,
   viewMode,
@@ -70,10 +86,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   videoLikesCount = 0,
   onNavigateToAdmin,
   bannerConfig,
+  featuredAppLink,
   isAdmin = false,
   isPwaInstalled = false,
   onOpenInstallModal,
   onRequireLogin,
+  onManageTelegramLinks,
+  onManageFeaturedAppLink,
 }) => {
   // Login pop-up modal state
   const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
@@ -100,12 +119,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     bannerConfig?.customShareUrl,
     bannerConfig?.linkPreviewUpdatedAt
   );
+  const IMO_SHARE_URL = buildImoShareUrl(bannerConfig?.customShareUrl);
+  const [copiedImoLink, setCopiedImoLink] = useState(false);
 
   const handleCopyAppLink = async () => {
     soundFX.playSuccess();
     await copyToClipboard(PUBLIC_APP_URL);
     setCopiedLink(true);
     setTimeout(() => setCopiedLink(false), 2500);
+  };
+
+  const handleCopyImoLink = async () => {
+    soundFX.playSuccess();
+    await copyToClipboard(IMO_SHARE_URL);
+    setCopiedImoLink(true);
+    setTimeout(() => setCopiedImoLink(false), 2500);
   };
 
   const [shareStatusNote, setShareStatusNote] = useState<string | null>(null);
@@ -169,7 +197,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setTimeout(() => setSavedSuccess(false), 2500);
   };
 
-  // Send message to Suzika / Admin
+  // Send message directly to unified Smart Chat inbox (same place as floating chat)
   const handleAdminSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     const text = adminMsgText.trim();
@@ -177,8 +205,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     soundFX.playSuccess();
     onSendMessageToAdmin(text, msgCategory);
     setAdminMsgText('');
-    setSentNotice('মেসেজটি সফলভাবে সুজিকার এডমিন ডেস্কে পাঠানো হয়েছে। খুব দ্রুত রিপ্লাই পাবেন!');
-    setTimeout(() => setSentNotice(null), 4000);
+    setSentNotice('মেসেজটি সরাসরি সুজিকার লাইভ চ্যাটে পাঠানো হয়েছে।');
+    setTimeout(() => setSentNotice(null), 3500);
   };
 
   return (
@@ -416,10 +444,43 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </div>
         </div>
 
+        {/* Dedicated IMO Link Box (1200x630 Clean Preview) */}
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 bg-[#0b0e18] p-2 rounded-2xl border border-amber-500/30">
+          <div className="flex-1 px-3 py-1 font-mono text-xs text-amber-300 truncate select-all">
+            <span className="text-[10px] font-sans font-bold uppercase tracking-wider text-amber-400 mr-2">
+              IMO:
+            </span>
+            {IMO_SHARE_URL}
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyImoLink}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 shadow-md transition-all ${
+                copiedImoLink
+                  ? 'bg-emerald-500 text-white'
+                  : 'bg-gradient-to-r from-amber-500 to-orange-500 text-white hover:opacity-95 active:scale-95'
+              }`}
+            >
+              {copiedImoLink ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  <span>ইমু লিংক কপি!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>ইমু লিংক কপি</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
         {/* Active Link Preview Card Thumbnail */}
         <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-[#0b0e18] border border-[#252a3d]">
           <img
-            src={(bannerConfig?.linkPreviewImageUrl || '').trim() || '/link-preview-v4.jpg'}
+            src={(bannerConfig?.linkPreviewImageUrl || '').trim() || '/link-preview-v5.jpg'}
             alt="Link Preview"
             className="w-24 h-[50px] rounded-lg object-cover border border-[#ff35bb]/40 shrink-0"
           />
@@ -480,28 +541,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           </p>
         )}
 
-        <p className="text-[11px] text-[#9da4b8] bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 leading-relaxed">
-          💡 ইমুতে দ্রুত প্রিভিউ ছবিসহ পাঠাতে উপরের <strong className="text-[#ff80d5]">&quot;ছবিসহ শেয়ার করুন&quot;</strong> বা <strong className="text-[#ff80d5]">&quot;প্রিভিউ ছবি সেভ + লিংক কপি&quot;</strong> ব্যবহার করুন। আর শুধু <code className="text-white">suzika-call-pic.web.app/xx</code> লিংক পেস্টে নতুন ছবি দেখাতে চাইলে অ্যাডমিন প্যানেল থেকে ছবি সেভের পর একবার <code className="text-[#00d2ff]">npm run build &amp;&amp; firebase deploy --only hosting</code> দিয়ে সাইটটি আপডেট করতে হবে।
-        </p>
-
-        {/* Vital Instruction: Address Bar vs Google Search */}
-        <div className="p-3.5 rounded-2xl bg-[#0e1428] border border-[#00d2ff]/30 text-xs space-y-2">
-          <div className="flex items-center gap-2 text-[#00d2ff] font-bold text-xs">
-            <Sparkles className="w-4 h-4 text-[#00d2ff] shrink-0" />
-            <span>অন্য ডিভাইসে লিংক কাজ করানোর সঠিক নিয়ম:</span>
-          </div>
-          <div className="space-y-1.5 text-[11px] text-[#c7d2fe] leading-relaxed">
-            <p className="flex items-start gap-1.5">
-              <span className="text-red-400 font-bold shrink-0">❌ ভুল পদ্ধতি:</span>
-              <span>গুগল সার্চ বক্সে খুঁজবেন না। এটি লাইভ অ্যাপ্লিকেশন।</span>
-            </p>
-            <p className="flex items-start gap-1.5">
-              <span className="text-emerald-400 font-bold shrink-0">✅ সঠিক পদ্ধতি:</span>
-              <span>মোবাইলের Chrome ব্রাউজারের একেবারে উপরের <strong>Address Bar</strong>-এ লিংকটি পেস্ট করে কিবোর্ডের <strong>Go / Enter (⏎)</strong> চাপুন।</span>
-            </p>
-          </div>
-        </div>
-
         {/* AdMob Banner inside Profile */}
         <div className="pt-2">
           <AdBanner slotName="profile-banner" format="banner" config={bannerConfig} />
@@ -509,108 +548,226 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       </div>
 
       {/* ========================================================================= */}
-      {/* 4. DIRECT CHAT & SMS WITH SUZIKA (ADMIN CONTACT DESK) */}
+      {/* 3.5 TELEGRAM GROUPS, CHANNELS & LINKS (WITH THUMBNAIL / PROFILE PIC) */}
       {/* ========================================================================= */}
-      <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1b122c] via-[#111524] to-[#0c0f1c] border border-[#ff35bb]/40 shadow-2xl space-y-4">
-        {/* Suzika's Creator Card Header */}
-        <div className="p-4 rounded-2xl bg-gradient-to-r from-[#2c0e3a] via-[#1a1430] to-[#121f3a] border border-[#ff35bb]/30 flex flex-col sm:flex-row items-center sm:items-start gap-3.5 text-center sm:text-left">
-          <div className="relative">
-            <div className="w-16 h-16 rounded-2xl p-0.5 bg-gradient-to-tr from-[#ff35bb] via-[#f72585] to-[#00d2ff] shadow-lg shadow-[#ff35bb]/30 flex items-center justify-center">
-              <div className="w-full h-full rounded-[14px] bg-[#101426] flex items-center justify-center text-2xl font-black text-white font-display">
-                S
+      {(() => {
+        const activeTelegramLinks = (bannerConfig?.telegramLinks || []).filter(
+          (item) => item && item.isActive !== false && item.url?.trim()
+        );
+        if (activeTelegramLinks.length === 0 && !isAdmin) return null;
+
+        return (
+          <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-[#0a1a2e] via-[#10162b] to-[#0b0e1c] border border-[#0088cc]/45 shadow-xl space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-2xl bg-gradient-to-tr from-[#0088cc] to-[#00d2ff] flex items-center justify-center text-white shadow-md shadow-[#0088cc]/30 shrink-0">
+                  <Send className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="font-display font-bold text-sm sm:text-base text-white truncate">
+                      {bannerConfig?.telegramSectionTitle || 'অফিশিয়াল টেলিগ্রাম গ্রুপ ও চ্যানেল'}
+                    </h2>
+                    {activeTelegramLinks.length > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-[#0088cc]/20 border border-[#0088cc]/40 text-[#7ce8ff] text-[10px] font-bold font-mono-numbers">
+                        {activeTelegramLinks.length}টি
+                      </span>
+                    )}
+                  </div>
+                  {bannerConfig?.telegramSectionSubtitle && (
+                    <p className="text-[11px] text-[#9da4b8] truncate">
+                      {bannerConfig.telegramSectionSubtitle}
+                    </p>
+                  )}
+                </div>
               </div>
-            </div>
-            {/* Green glowing online dot */}
-            <span className="absolute -bottom-1 -right-1 flex h-4 w-4">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-4 w-4 bg-emerald-500 border-2 border-[#101426]"></span>
-            </span>
-          </div>
 
-          <div className="flex-1 min-w-0">
-            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2">
-              <h2 className="font-display font-black text-lg text-white">Suzika / সুজিকা</h2>
-              <span className="px-2 py-0.5 rounded-full bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-[10px] font-black uppercase tracking-wider shadow-sm flex items-center gap-1">
-                <ShieldCheck className="w-3 h-3" />
-                <span>Admin & Creator</span>
-              </span>
-              <span className="text-[10px] text-emerald-400 font-bold bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full">
-                ● 100% সততা গ্যারান্টি
-              </span>
+              {isAdmin && onManageTelegramLinks && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundFX.playPop();
+                    onManageTelegramLinks();
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-[#0088cc]/20 hover:bg-[#0088cc]/35 border border-[#0088cc]/50 text-[#7ce8ff] text-[11px] font-bold flex items-center gap-1 shrink-0 transition-all"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{activeTelegramLinks.length === 0 ? 'গ্রুপ / চ্যানেল যোগ করুন' : 'ম্যানেজ'}</span>
+                </button>
+              )}
             </div>
 
-            {/* Suzika's exact bio message */}
-            <div className="mt-2 p-3 rounded-xl bg-[#090c18]/80 border border-[#ff35bb]/20 text-xs text-[#f1d7ec] leading-relaxed">
-              &ldquo;👌আমি সবার মত না 100% সততার সাথে কাজ করে টাকা নেই কাউকে মিথ্যা বলে টাকা নেই না!!!!👌 যেভাবে বলবেন মজা দিয়ে কাজ করবো।।👉👌🤳 কথা কাজে মিল থাকলে কাজের কথা বলেন ???💯 আমাকে পাশে পাবে রিপ্লাই পাবে সব সময় 100% গ্যারান্টি💋❤️🙋🙋&rdquo;
-            </div>
-
-            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-3 text-[11px] text-[#9da4b8] mt-2">
-              <span className="text-emerald-400 font-semibold flex items-center gap-1">
-                <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                অনলাইনে আছি · সরাসরি মেসেজ দিন
-              </span>
-              <span>·</span>
-              <span className="text-[#00d2ff]">24/7 লাইভ চ্যাট রেসপন্স</span>
-            </div>
-          </div>
-        </div>
-
-        {/* Quick Message Chips */}
-        <div>
-          <span className="text-[11px] font-bold text-[#d5cce7] mb-1.5 block">
-            দ্রুত মেসেজ পাঠান (ট্যাপ করে লিখুন):
-          </span>
-          <div className="flex flex-wrap gap-1.5">
-            {[
-              'হাই সুজিকা! 👋',
-              'কাজের কথা বলতে চাই 📞',
-              'তোমার নতুন এক্সক্লুসিভ ছবি দেখতে চাই ❤️',
-              'ভিডিও কল সুবিধা ও ডিটেইলস দাও 🎥',
-              'ইমো / হোয়াটসঅ্যাপ নাম্বার দাও 💬',
-            ].map((quickText) => (
+            {activeTelegramLinks.length === 0 ? (
               <button
-                key={quickText}
                 type="button"
                 onClick={() => {
                   soundFX.playPop();
-                  setAdminMsgText(quickText);
+                  onManageTelegramLinks?.();
                 }}
-                className="px-2.5 py-1 rounded-xl bg-[#161a2b] hover:bg-[#232b47] border border-[#252a3d] text-xs text-[#00d2ff] hover:text-white transition-colors text-left"
+                className="w-full p-4 rounded-2xl border border-dashed border-[#0088cc]/50 bg-[#0b1324]/70 hover:bg-[#0f1b33] text-center space-y-1 transition-all"
               >
-                + {quickText}
+                <div className="text-xs font-bold text-[#7ce8ff]">
+                  + এখানে থাম্বনেইল বা প্রোফাইল পিকচারসহ Telegram গ্রুপ / চ্যানেল / লিংক সেট করুন
+                </div>
+                <div className="text-[11px] text-[#9da4b8]">
+                  এখানে ক্লিক করে Admin Panel থেকে একসাথে একাধিক গ্রুপ ও চ্যানেল যোগ করতে পারবেন।
+                </div>
+              </button>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {activeTelegramLinks.map((tg) => {
+                  const safeHref = normalizeTelegramOrWebUrl(tg.url);
+                  const kindLabel = tg.kind === 'channel' ? 'Channel' : tg.kind === 'group' ? 'Group' : 'Link';
+                  const btnLabel =
+                    (tg.buttonText || '').trim() ||
+                    (tg.kind === 'channel' ? 'চ্যানেলে যান' : tg.kind === 'group' ? 'গ্রুপে জয়েন' : 'ওপেন করুন');
+                  return (
+                    <a
+                      key={tg.id}
+                      href={safeHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={() => soundFX.playPop()}
+                      className="group p-3 rounded-2xl bg-[#0b1020]/90 hover:bg-[#101830] border border-[#0088cc]/35 hover:border-[#00d2ff]/70 flex items-center gap-3 transition-all shadow-md"
+                    >
+                      {/* Thumbnail / Profile Pic */}
+                      <div className="relative w-13 h-13 sm:w-14 sm:h-14 rounded-2xl overflow-hidden bg-gradient-to-tr from-[#0088cc] to-[#00d2ff] border border-[#00d2ff]/45 flex items-center justify-center text-white font-black text-base shrink-0 shadow-md">
+                        {tg.imageUrl ? (
+                          <img
+                            src={tg.imageUrl}
+                            alt={tg.name}
+                            loading="lazy"
+                            decoding="async"
+                            onError={(e) => {
+                              (e.currentTarget as HTMLImageElement).style.display = 'none';
+                            }}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span>{tg.name?.charAt(0).toUpperCase() || 'T'}</span>
+                        )}
+                        <span className="absolute -bottom-0.5 -right-0.5 w-5 h-5 rounded-full bg-[#0088cc] border-2 border-[#0b1020] flex items-center justify-center text-white">
+                          <Send className="w-2.5 h-2.5" />
+                        </span>
+                      </div>
+
+                      {/* Info */}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <h3 className="font-bold text-xs sm:text-sm text-white truncate group-hover:text-[#7ce8ff] transition-colors">
+                            {tg.name}
+                          </h3>
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-[#0088cc]/20 text-[#7ce8ff] border border-[#0088cc]/35 shrink-0">
+                            {tg.kind === 'channel' ? (
+                              <Radio className="w-2.5 h-2.5" />
+                            ) : tg.kind === 'group' ? (
+                              <Users className="w-2.5 h-2.5" />
+                            ) : (
+                              <Link2 className="w-2.5 h-2.5" />
+                            )}
+                            <span>{kindLabel}</span>
+                          </span>
+                          {tg.badgeText && (
+                            <span className="px-1.5 py-0.2 rounded-full text-[9px] font-bold bg-[#ff35bb]/20 text-[#ff8ce4] border border-[#ff35bb]/35 shrink-0">
+                              {tg.badgeText}
+                            </span>
+                          )}
+                        </div>
+                        {tg.description ? (
+                          <p className="text-[11px] text-[#9da4b8] line-clamp-2 leading-snug">
+                            {tg.description}
+                          </p>
+                        ) : (
+                          <p className="text-[10px] text-[#00d2ff]/80 font-mono truncate">
+                            {safeHref}
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Join Button */}
+                      <span className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-[#0088cc] to-[#00b4ff] group-hover:brightness-110 text-white text-[10px] sm:text-[11px] font-extrabold flex items-center gap-1 shrink-0 shadow-sm">
+                        <span>{btnLabel}</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </span>
+                    </a>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* ========================================================================= */}
+      {/* 4. FEATURED APP / PROFILE LINK PREVIEW + DIRECT CHAT & SMS */}
+      {/* ========================================================================= */}
+      <div className="p-5 rounded-3xl bg-gradient-to-b from-[#1b122c] via-[#111524] to-[#0c0f1c] border border-[#ff35bb]/40 shadow-2xl space-y-4">
+        <FeaturedAppLinkCard
+          config={featuredAppLink}
+          isAdmin={isAdmin}
+          onEditClick={onManageFeaturedAppLink}
+        />
+
+        {/* Quick Message Chips (1-Tap Shortcut SMS -> Goes Straight to Unified Smart Chat) */}
+        <div>
+          <span className="text-[11px] font-bold text-[#d5cce7] mb-1.5 block">
+            দ্রুত শর্টকাট SMS পাঠান (ট্যাপ করলেই সরাসরি চ্যাটে যাবে):
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {[
+              { text: 'হাই সুজিকা! 👋', cat: 'General' as const },
+              { text: 'কাজের কথা বলতে চাই 📞', cat: 'Photo Request' as const },
+              { text: 'তোমার নতুন এক্সক্লুসিভ ছবি দেখতে চাই ❤️', cat: 'Photo Request' as const },
+              { text: 'ভিডিও কল সুবিধা ও ডিটেইলস দাও 🎥', cat: 'Video Upload' as const },
+              { text: 'ইমো / হোয়াটসঅ্যাপ নাম্বার দাও 💬', cat: 'General' as const },
+            ].map((item) => (
+              <button
+                key={item.text}
+                type="button"
+                onClick={() => {
+                  soundFX.playSuccess();
+                  onSendMessageToAdmin(item.text, item.cat);
+                  setSentNotice('শর্টকাট SMS সরাসরি চ্যাটে পাঠানো হয়েছে।');
+                  setTimeout(() => setSentNotice(null), 3500);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-[#161a2b] hover:bg-[#232b47] border border-[#252a3d] hover:border-[#00d2ff]/50 text-xs text-[#00d2ff] hover:text-white transition-all active:scale-95 text-left"
+              >
+                + {item.text}
               </button>
             ))}
           </div>
         </div>
 
         {/* Live Chat Message Input */}
-        <form onSubmit={handleAdminSubmit} className="space-y-2.5">
-          <div className="flex gap-2">
+        <form onSubmit={handleAdminSubmit} className="space-y-2">
+          <div className="flex flex-col sm:flex-row gap-2">
             <select
               value={msgCategory}
               onChange={(e) => setMsgCategory(e.target.value as any)}
-              className="bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none"
+              className="bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-2.5 py-2 text-xs text-white focus:outline-none sm:w-auto w-full"
             >
               <option value="General">সরাসরি চ্যাট</option>
               <option value="Photo Request">কাজের কথা / ফটো রিকোয়েস্ট</option>
               <option value="Video Upload">ভিডিও কল অনুসন্ধান</option>
               <option value="Sponsorship">স্পন্সর / ভিআইপি</option>
             </select>
-            <input
-              type="text"
-              required
-              value={adminMsgText}
-              onChange={(e) => setAdminMsgText(e.target.value)}
-              placeholder="সুজিকাকে সরাসরি মেসেজ লিখুন..."
-              className="flex-1 bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white placeholder-[#9da4b8]/50 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold shadow-md shadow-[#ff35bb]/30 hover:opacity-95 active:scale-95 transition-all flex items-center gap-1.5 shrink-0"
-            >
-              <Send className="w-3.5 h-3.5" />
-              <span>SMS পাঠান</span>
-            </button>
+            <div className="flex items-center gap-2 flex-1 min-w-0">
+              <input
+                type="text"
+                required
+                value={adminMsgText}
+                onChange={(e) => setAdminMsgText(e.target.value)}
+                placeholder="সুজিকাকে সরাসরি মেসেজ লিখুন..."
+                className="flex-1 min-w-0 bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white placeholder-[#9da4b8]/50 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="px-3.5 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold shadow-md shadow-[#ff35bb]/30 hover:opacity-95 active:scale-95 transition-all flex items-center gap-1.5 shrink-0 whitespace-nowrap"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>SMS পাঠান</span>
+              </button>
+            </div>
           </div>
 
           {sentNotice && (
@@ -619,42 +776,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
           )}
         </form>
-
-        {/* Live Chat Message Stream */}
-        {adminMessages.length > 0 && (
-          <div className="mt-4 pt-4 border-t border-[#252a3d] space-y-2.5">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-bold text-white flex items-center gap-1.5">
-                <MessageCircle className="w-3.5 h-3.5 text-[#ff35bb]" />
-                <span>সুজিকার সাথে চ্যাট হিস্ট্রি ({adminMessages.length})</span>
-              </h4>
-              <span className="text-[10px] text-emerald-400">রিয়েল-টাইম সিঙ্ক</span>
-            </div>
-
-            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-              {adminMessages.map((msg) => (
-                <div key={msg.id} className="p-3 rounded-2xl bg-[#0e1222] border border-[#252a3d] text-xs space-y-1.5">
-                  <div className="flex items-center justify-between text-[10px] text-[#9da4b8]">
-                    <span className="font-bold text-[#00d2ff]">{msg.senderName} ({msg.category})</span>
-                    <span>{msg.timestamp}</span>
-                  </div>
-                  <p className="text-white leading-relaxed pl-1">{msg.message}</p>
-                  
-                  {msg.reply && (
-                    <div className="mt-2 p-2.5 rounded-xl bg-gradient-to-r from-[#2a0e3a] to-[#151a30] border border-[#ff35bb]/40 text-xs">
-                      <div className="flex items-center gap-1 font-bold text-[#ff8ce4] mb-0.5 text-[11px]">
-                        <ShieldCheck className="w-3.5 h-3.5 text-[#ff35bb]" />
-                        <span>{msg.reply.adminName || 'Suzika (সুজিকা)'}</span>
-                        <span className="text-[9px] text-[#9da4b8] font-normal ml-auto">{msg.reply.timestamp}</span>
-                      </div>
-                      <p className="text-[#f1d7ec] leading-relaxed">{msg.reply.text}</p>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
       </div>
 
       {/* ========================================================================= */}
@@ -792,9 +913,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           setIsLoginModalOpen(false);
           setIsEditingAccount(false);
         }}
-        onLogin={(name, phone, avatarUrl) => {
+        onLogin={async (name, phone, avatarUrl) => {
           if (onUserLogin) {
-            onUserLogin(name, phone, avatarUrl);
+            const res = await onUserLogin(name, phone, avatarUrl);
+            if (res && res.ok === false) {
+              return res;
+            }
           } else {
             onUpdateProfile({
               name,
@@ -806,11 +930,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           }
           setIsLoginModalOpen(false);
           setIsEditingAccount(false);
+          return { ok: true };
         }}
         initialName={userProfile.name}
         initialPhone={userProfile.phone}
         initialAvatarUrl={userProfile.avatarUrl}
         isEditing={isEditingAccount}
+        boundAccountHint={boundAccountHint}
       />
     </div>
   );

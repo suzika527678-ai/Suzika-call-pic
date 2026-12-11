@@ -2,8 +2,12 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
+import dns from 'dns';
+import net from 'net';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { getFirestore, collection, getDocs, getDoc, doc, deleteDoc, setDoc } from 'firebase/firestore';
+import { getFirestore, collection, getDocs, getDoc, doc, deleteDoc, setDoc, query, orderBy, limit } from 'firebase/firestore';
+import { generateSuzikaAiReply, SuzikaAiError } from './src/server/suzikaAiReply.ts';
+import { computeHumanReplyDelayMs } from './src/utils/chatTiming.ts';
 
 const firebaseConfig = {
   apiKey: "AIzaSyAUpa-fB_19rJikt32YrfLxZD5MUJbEf9o",
@@ -25,6 +29,46 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 app.use(express.json({ limit: '150mb' }));
 app.use(express.urlencoded({ limit: '150mb', extended: true }));
+
+const ALLOWED_CORS_ORIGINS = new Set([
+  'https://suzikacallpic-live.web.app',
+  'https://suzikacallpic-live.firebaseapp.com',
+  'https://suzika-call-pic.web.app',
+  'https://suzika-call-pic.firebaseapp.com',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+]);
+
+function isAllowedCorsOrigin(origin?: string): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    if (ALLOWED_CORS_ORIGINS.has(parsed.origin)) return true;
+    if (parsed.protocol === 'https:' && parsed.hostname.endsWith('.run.app')) return true;
+    if (parsed.protocol === 'https:' && (parsed.hostname.endsWith('.web.app') || parsed.hostname.endsWith('.firebaseapp.com'))) {
+      return parsed.hostname.includes('suzika');
+    }
+    if ((parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && isAllowedCorsOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  return next();
+});
 
 const uploadsDir = path.join(__dirname, 'public', 'uploads');
 if (!fs.existsSync(uploadsDir)) {
@@ -97,7 +141,7 @@ interface ServerVideoManifest {
 const videoManifestCache = new Map<string, ServerVideoManifest>();
 const videoChunkCache = new Map<string, Buffer>();
 const inFlightVideoChunkReads = new Map<string, Promise<Buffer | null>>();
-const MAX_SERVER_CACHED_CHUNKS = 120; // ~80 MB LRU RAM cache
+const MAX_SERVER_CACHED_CHUNKS = 240; // ~163 MB LRU RAM cache
 
 function getCachedChunkBuffer(cacheKey: string): Buffer | null {
   const buf = videoChunkCache.get(cacheKey);
@@ -209,7 +253,7 @@ async function resolveOrAssembleCloudVideo(videoId: string, requestedExt = 'mp4'
       const buffers: Buffer[] = new Array(totalChunks);
       let nextIdx = 0;
       let aborted = false;
-      const workerCount = Math.min(8, totalChunks);
+      const workerCount = Math.min(2, totalChunks);
 
       await Promise.all(
         Array.from({ length: workerCount }, async () => {
@@ -243,6 +287,59 @@ async function resolveOrAssembleCloudVideo(videoId: string, requestedExt = 'mp4'
   return assemblyPromise;
 }
 
+function hasEarlyMoovAtom(buf: Buffer | null | undefined): boolean {
+  if (!buf || buf.length < 16) return false;
+  let off = 0;
+  let boxes = 0;
+  while (off + 8 <= buf.length && boxes < 6) {
+    const size = buf.readUInt32BE(off);
+    const type = buf.subarray(off + 4, off + 8).toString('ascii');
+    if (type === 'moov') return true;
+    if (type === 'mdat' || size < 8) return false;
+    off += size;
+    boxes++;
+  }
+  return false;
+}
+
+function warmVideoInitialChunks(safeId: string, totalChunks: number): void {
+  if (totalChunks <= 0) return;
+  getVideoChunkCached(safeId, 0)
+    .then((chunk0) => {
+      // Only warm tail chunks if MOOV atom is NOT already at the start of chunk 0
+      if (totalChunks > 1 && !hasEarlyMoovAtom(chunk0)) {
+        getVideoChunkCached(safeId, totalChunks - 1).catch(() => {});
+        if (totalChunks > 2) {
+          getVideoChunkCached(safeId, totalChunks - 2).catch(() => {});
+        }
+      }
+    })
+    .catch(() => {});
+}
+
+app.get('/api/video-prefetch/:name', async (req, res) => {
+  try {
+    const safeName = path.basename(req.params.name || '');
+    const dotIdx = safeName.lastIndexOf('.');
+    const videoId = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName;
+    const ext = dotIdx > 0 ? safeName.slice(dotIdx + 1) : 'mp4';
+    const safeId = path.basename(videoId).replace(/[^a-zA-Z0-9._-]/g, '');
+    const cleanExt = ext.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'mp4';
+    if (!safeId) return res.status(400).json({ ok: false });
+
+    const manifest = await getVideoManifestCached(safeId);
+    if (manifest) {
+      warmVideoInitialChunks(safeId, manifest.totalChunks);
+      if (req.query?.full === '1') {
+        resolveOrAssembleCloudVideo(safeId, manifest.ext || cleanExt).catch(() => {});
+      }
+    }
+    return res.json({ ok: true });
+  } catch {
+    return res.json({ ok: false });
+  }
+});
+
 app.head('/api/video-stream/:name', async (req, res) => {
   try {
     const safeName = path.basename(req.params.name || '');
@@ -265,11 +362,8 @@ app.head('/api/video-stream/:name', async (req, res) => {
       return res.status(404).end();
     }
 
-    // Pre-warm ONLY Chunk 0 + Last Chunk (moov atom) first so video starts immediately on tap
-    getVideoChunkCached(safeId, 0).catch(() => {});
-    if (manifest.totalChunks > 1) {
-      getVideoChunkCached(safeId, manifest.totalChunks - 1).catch(() => {});
-    }
+    // Pre-warm initial chunks + tail MOOV chunks so first frame + seek start instantly
+    warmVideoInitialChunks(safeId, manifest.totalChunks);
 
     res.setHeader('Content-Type', manifest.mimeType || 'video/mp4');
     res.setHeader('Accept-Ranges', 'bytes');
@@ -329,8 +423,20 @@ app.get('/api/video-stream/:name', async (req, res) => {
       return;
     }
 
-    // Progressive on-demand chunk-level HTTP Range streaming directly from Firestore chunks
-    const manifest = await getVideoManifestCached(safeId);
+    // Peek Range header early so start === 0 fetches manifest + chunk 0 in parallel
+    const rangeHeader = req.headers?.range;
+    let peekStart = 0;
+    if (rangeHeader && typeof rangeHeader === 'string') {
+      const parsedPeek = parseInt(rangeHeader.replace(/bytes=/, '').split('-')[0], 10);
+      if (!isNaN(parsedPeek) && parsedPeek >= 0) {
+        peekStart = parsedPeek;
+      }
+    }
+
+    const [manifest, preloadedChunk0] = await Promise.all([
+      getVideoManifestCached(safeId),
+      peekStart === 0 ? getVideoChunkCached(safeId, 0).catch(() => null) : Promise.resolve(null),
+    ]);
     if (!manifest) {
       return res.status(404).send('Video stream not found');
     }
@@ -365,15 +471,15 @@ app.get('/api/video-stream/:name', async (req, res) => {
     let safeEnd = fileSize - 1;
     let isRange = false;
 
-    const rangeHeader = req.headers?.range;
     if (rangeHeader && typeof rangeHeader === 'string' && fileSize > 0) {
       const parts = rangeHeader.replace(/bytes=/, '').split('-');
       const parsedStart = parseInt(parts[0], 10);
       if (!isNaN(parsedStart) && parsedStart >= 0 && parsedStart < fileSize) {
         start = parsedStart;
         const parsedEnd = parts[1] ? parseInt(parts[1], 10) : NaN;
-        // Cap open-ended Range probes to ~2 MB (3 chunks) so playback starts after 1-2 chunks instead of waiting for all 10+ MB
-        const maxOpenEnd = Math.min(fileSize - 1, start + 2 * 1024 * 1024 - 1);
+        // Stream a smooth 6-chunk (~4.1 MB) progressive window so Chrome plays continuously without re-opening TCP/HTTP ranges mid-preview
+        const openWindowBytes = CHUNK_RAW_BYTES * 6;
+        const maxOpenEnd = Math.min(fileSize - 1, start + openWindowBytes - 1);
         safeEnd = !isNaN(parsedEnd) ? Math.min(parsedEnd, fileSize - 1) : maxOpenEnd;
         isRange = true;
       } else if (!isNaN(parsedStart) && parsedStart >= fileSize) {
@@ -391,6 +497,9 @@ app.get('/api/video-stream/:name', async (req, res) => {
       res.status(200);
       res.setHeader('Content-Length', fileSize);
     }
+    if (typeof (res as any).flushHeaders === 'function') {
+      (res as any).flushHeaders();
+    }
 
     let clientClosed = false;
     req.on('close', () => {
@@ -403,15 +512,27 @@ app.get('/api/video-stream/:name', async (req, res) => {
     const startChunk = Math.floor(start / CHUNK_RAW_BYTES);
     const endChunk = Math.floor(safeEnd / CHUNK_RAW_BYTES);
 
-    // Prefetch chunks inside this range + 2 chunks ahead concurrently
-    const lookaheadEnd = Math.min(totalChunks - 1, endChunk + 2);
-    for (let i = startChunk; i <= lookaheadEnd; i++) {
+    // Only warm tail MOOV chunks if chunk 0 doesn't already start with ftyp+moov
+    if (start === 0 && totalChunks > 1 && !hasEarlyMoovAtom(preloadedChunk0)) {
+      getVideoChunkCached(safeId, totalChunks - 1).catch(() => {});
+      if (totalChunks > 2) {
+        getVideoChunkCached(safeId, totalChunks - 2).catch(() => {});
+      }
+    }
+
+    // Keep tight +2 sliding lookahead ahead of the currently written chunk so byte 0 flushes immediately
+    const aheadDelta = 2;
+    for (let i = startChunk + 1; i <= Math.min(totalChunks - 1, startChunk + aheadDelta); i++) {
       getVideoChunkCached(safeId, i).catch(() => {});
     }
 
     for (let idx = startChunk; idx <= endChunk; idx++) {
       if (clientClosed) return;
-      const chunkBuf = await getVideoChunkCached(safeId, idx);
+      const slidingAhead = idx + aheadDelta;
+      if (slidingAhead < totalChunks) {
+        getVideoChunkCached(safeId, slidingAhead).catch(() => {});
+      }
+      const chunkBuf = idx === 0 && preloadedChunk0 ? preloadedChunk0 : await getVideoChunkCached(safeId, idx);
       if (clientClosed) return;
       if (!chunkBuf) {
         res.end();
@@ -445,10 +566,12 @@ app.get('/api/video-stream/:name', async (req, res) => {
       res.end();
     }
 
-    // Complete background disk assembly once active chunks have been served
+    // Defer gentle background full disk assembly only after startup playback has settled
     setTimeout(() => {
-      resolveOrAssembleCloudVideo(safeId, manifest.ext || cleanExt).catch(() => {});
-    }, 100);
+      if (!clientClosed || start > 0) {
+        resolveOrAssembleCloudVideo(safeId, manifest.ext || cleanExt).catch(() => {});
+      }
+    }, start === 0 ? 4500 : 1200);
   } catch (err: any) {
     if (!res.headersSent) {
       return res.status(500).send(err?.message || 'Video stream failed');
@@ -608,8 +731,72 @@ app.get('/api/health', (_req, res) => {
     status: 'ok',
     name: 'SUZIKA Call Pic',
     version: '1.0.0',
+    aiRelayActive: smartChatRelayStarted,
     timestamp: new Date().toISOString(),
   });
+});
+
+const directAiInFlightPromises = new Map<string, Promise<{ reply: string; model: string }>>();
+const directAiResultCache = new Map<string, { reply: string; model: string; ts: number }>();
+
+// Server-side Gemini AI Auto-Reply for SUZIKA Official Smart Chat (deduplicated per msgId)
+app.post('/api/smart-chat/ai-reply', async (req, res) => {
+  const { msgId, message, userName, imageDataUrl, officialName, personaPrompt, history, appContext } = req.body || {};
+  const cleanMsgId = typeof msgId === 'string' ? msgId.trim() : '';
+
+  try {
+    if (cleanMsgId) {
+      const cached = directAiResultCache.get(cleanMsgId);
+      if (cached && Date.now() - cached.ts < 120000) {
+        return res.json({ reply: cached.reply, model: cached.model });
+      }
+      const existingPromise = directAiInFlightPromises.get(cleanMsgId);
+      if (existingPromise) {
+        const result = await existingPromise;
+        return res.json(result);
+      }
+      relayInFlightMsgIds.add(cleanMsgId);
+    }
+
+    const workPromise = generateSuzikaAiReply({
+      message: String(message || ''),
+      userName: String(userName || ''),
+      imageDataUrl: typeof imageDataUrl === 'string' ? imageDataUrl : undefined,
+      officialName: typeof officialName === 'string' ? officialName : undefined,
+      personaPrompt: typeof personaPrompt === 'string' ? personaPrompt : undefined,
+      history: Array.isArray(history) ? history : [],
+      appContext: appContext && typeof appContext === 'object' ? appContext : undefined,
+    });
+
+    if (cleanMsgId) {
+      directAiInFlightPromises.set(cleanMsgId, workPromise);
+    }
+
+    const result = await workPromise;
+    if (cleanMsgId) {
+      relayHandledMsgIds.add(cleanMsgId);
+      directAiResultCache.set(cleanMsgId, { ...result, ts: Date.now() });
+      if (directAiResultCache.size > 300) {
+        const oldestKey = directAiResultCache.keys().next().value;
+        if (oldestKey) directAiResultCache.delete(oldestKey);
+      }
+    }
+    return res.json(result);
+  } catch (err: any) {
+    const status = err instanceof SuzikaAiError ? err.statusCode : 500;
+    if (cleanMsgId && (status === 429 || status === 503 || status === 400 || status === 403)) {
+      relayHandledMsgIds.add(cleanMsgId);
+    }
+    return res.status(status).json({
+      error: err?.message || 'AI reply failed',
+      ...(err instanceof SuzikaAiError && err.detail ? { detail: err.detail } : {}),
+    });
+  } finally {
+    if (cleanMsgId) {
+      directAiInFlightPromises.delete(cleanMsgId);
+      relayInFlightMsgIds.delete(cleanMsgId);
+    }
+  }
 });
 
 let cachedBannerForOg: { ts: number; data: Record<string, any> | null } = { ts: 0, data: null };
@@ -662,8 +849,8 @@ app.get('/api/og-preview/:idWithExt', async (req, res) => {
       return res.redirect(302, rawUrl);
     }
   } catch {}
-  const distPreview = path.join(__dirname, 'dist', 'link-preview-v4.jpg');
-  const pubPreview = path.join(__dirname, 'public', 'link-preview-v4.jpg');
+  const distPreview = path.join(__dirname, 'dist', 'link-preview-v5.jpg');
+  const pubPreview = path.join(__dirname, 'public', 'link-preview-v5.jpg');
   const filePath = fs.existsSync(distPreview) ? distPreview : pubPreview;
   if (fs.existsSync(filePath)) {
     res.setHeader('Content-Type', 'image/jpeg');
@@ -691,8 +878,8 @@ app.get('/api/og-preview.jpg', async (_req, res) => {
       return res.redirect(302, rawUrl);
     }
   } catch {}
-  const distPreview = path.join(__dirname, 'dist', 'link-preview-v4.jpg');
-  const pubPreview = path.join(__dirname, 'public', 'link-preview-v4.jpg');
+  const distPreview = path.join(__dirname, 'dist', 'link-preview-v5.jpg');
+  const pubPreview = path.join(__dirname, 'public', 'link-preview-v5.jpg');
   const filePath = fs.existsSync(distPreview) ? distPreview : pubPreview;
   if (fs.existsSync(filePath)) {
     res.setHeader('Content-Type', 'image/jpeg');
@@ -819,7 +1006,7 @@ function ensureServerFirestoreWatcher() {
       let bannerReady = false;
       let syncMetaReady = false;
 
-      fsOnSnapshot(collection(fbDb, 'photos'), (snap) => {
+      fsOnSnapshot(query(collection(fbDb, 'photos'), orderBy('slotNumber', 'desc'), limit(25)), (snap) => {
         if (!photosReady) {
           photosReady = true;
           return;
@@ -835,7 +1022,7 @@ function ensureServerFirestoreWatcher() {
         }
       }, () => {});
 
-      fsOnSnapshot(collection(fbDb, 'videos'), (snap) => {
+      fsOnSnapshot(query(collection(fbDb, 'videos'), limit(30)), (snap) => {
         if (!videosReady) {
           videosReady = true;
           return;
@@ -851,7 +1038,7 @@ function ensureServerFirestoreWatcher() {
         }
       }, () => {});
 
-      fsOnSnapshot(collection(fbDb, 'privateVideos'), (snap) => {
+      fsOnSnapshot(query(collection(fbDb, 'privateVideos'), orderBy('slotNumber', 'desc'), limit(25)), (snap) => {
         if (!privateReady) {
           privateReady = true;
           return;
@@ -899,6 +1086,371 @@ function ensureServerFirestoreWatcher() {
     });
 }
 
+// Server-Side Firestore AI Auto-Reply Relay Worker:
+// Automatically answers user DMs sent from Firebase Hosting (*.web.app) or other origins when client cannot hit Express directly.
+let smartChatRelayStarted = false;
+const relayHandledMsgIds = new Set<string>();
+const relayInFlightMsgIds = new Set<string>();
+const relayBootAtMs = Date.now();
+
+function encodeFirestoreRestValueServer(val: any): any {
+  if (val === undefined) return undefined;
+  if (val === null) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { nullValue: null };
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (Array.isArray(val)) {
+    return {
+      arrayValue: {
+        values: val.map(encodeFirestoreRestValueServer).filter(Boolean),
+      },
+    };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      const enc = encodeFirestoreRestValueServer(v);
+      if (enc !== undefined) fields[k] = enc;
+    }
+    return { mapValue: { fields } };
+  }
+  return undefined;
+}
+
+async function saveFirestoreDocReliableServer(collectionName: string, docId: string, payload: Record<string, any>): Promise<boolean> {
+  try {
+    await setDoc(doc(fbDb, collectionName, docId), payload);
+    return true;
+  } catch {}
+  try {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(payload)) {
+      const enc = encodeFirestoreRestValueServer(v);
+      if (enc !== undefined) fields[k] = enc;
+    }
+    const res = await fetch(`${FIRESTORE_REST_BASE}/${collectionName}/${encodeURIComponent(docId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function readRoomSmartChatMsgsRestServer(roomId: string, limitCount = 24): Promise<any[]> {
+  if (!roomId) return [];
+  try {
+    const res = await fetch(`${FIRESTORE_REST_BASE}:runQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'smartChatMessages' }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: 'roomId' },
+              op: 'EQUAL',
+              value: { stringValue: roomId },
+            },
+          },
+          limit: limitCount,
+        },
+      }),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const out: any[] = [];
+    for (const row of rows) {
+      const fields = row?.document?.fields;
+      if (!fields || typeof fields !== 'object') continue;
+      const obj: Record<string, any> = {};
+      for (const [k, v] of Object.entries<any>(fields)) {
+        if (v && typeof v === 'object') {
+          if ('stringValue' in v) obj[k] = v.stringValue;
+          else if ('integerValue' in v) obj[k] = Number(v.integerValue);
+          else if ('doubleValue' in v) obj[k] = Number(v.doubleValue);
+          else if ('booleanValue' in v) obj[k] = Boolean(v.booleanValue);
+        }
+      }
+      if (!obj.id && typeof row.document?.name === 'string') {
+        obj.id = row.document.name.split('/').pop();
+      }
+      if (obj.id) out.push(obj);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function readRecentSmartChatMsgsRestServer(limitCount = 30): Promise<any[]> {
+  try {
+    const res = await fetch(`${FIRESTORE_REST_BASE}:runQuery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'smartChatMessages' }],
+          orderBy: [{ field: { fieldPath: 'createdAtMs' }, direction: 'DESCENDING' }],
+          limit: limitCount,
+        },
+      }),
+    });
+    if (!res.ok) return [];
+    const rows = await res.json();
+    if (!Array.isArray(rows)) return [];
+    const out: any[] = [];
+    for (const row of rows) {
+      const fields = row?.document?.fields;
+      if (!fields || typeof fields !== 'object') continue;
+      const obj: Record<string, any> = {};
+      for (const [k, v] of Object.entries<any>(fields)) {
+        if (v && typeof v === 'object') {
+          if ('stringValue' in v) obj[k] = v.stringValue;
+          else if ('integerValue' in v) obj[k] = Number(v.integerValue);
+          else if ('doubleValue' in v) obj[k] = Number(v.doubleValue);
+          else if ('booleanValue' in v) obj[k] = Boolean(v.booleanValue);
+        }
+      }
+      if (!obj.id && typeof row.document?.name === 'string') {
+        obj.id = row.document.name.split('/').pop();
+      }
+      if (obj.id) out.push(obj);
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function processRelayAiCandidate(msg: any, recentMsgs: any[]): Promise<void> {
+  const msgId = String(msg?.id || '').trim();
+  const roomId = String(msg?.roomId || '').trim();
+  if (!msgId || !roomId.startsWith('dm-')) return;
+  if (msg.senderRole !== 'user') return;
+  if (relayHandledMsgIds.has(msgId) || relayInFlightMsgIds.has(msgId)) return;
+
+  const msgTs = Number(msg.createdAtMs) || 0;
+  // Ignore ancient history prior to server boot unless flagged explicitly within 3 minutes
+  const maxAgeMs = msg.needsServerAiReply ? 180000 : 75000;
+  const lookbackMs = msg.needsServerAiReply ? 180000 : 90000;
+  if (msgTs < relayBootAtMs - lookbackMs || Date.now() - msgTs > maxAgeMs) {
+    relayHandledMsgIds.add(msgId);
+    return;
+  }
+
+  const aiReplyDocId = `schat-ai-for-${msgId}`;
+  const hasAdminReplyAlready = (msgs: any[]) =>
+    msgs.some(
+      (m) =>
+        m &&
+        m.roomId === roomId &&
+        m.senderRole === 'admin' &&
+        (m.id === aiReplyDocId ||
+          m.replyToMsgId === msgId ||
+          (!String(m.id || '').startsWith('schat-ai-for-') && (Number(m.createdAtMs) || 0) >= msgTs))
+    );
+
+  if (hasAdminReplyAlready(recentMsgs)) {
+    relayHandledMsgIds.add(msgId);
+    return;
+  }
+
+  const updateAdminRelayTypingStatus = async (
+    typingRoomId: string | null,
+    officialName = 'SUZIKA Official',
+    officialAvatarUrl = ''
+  ) => {
+    try {
+      await saveFirestoreDocReliableServer('smartChatStatus', 'admin-suzika', {
+        id: 'admin-suzika',
+        name: officialName,
+        avatarUrl: officialAvatarUrl,
+        avatarText: officialName.charAt(0).toUpperCase() || 'S',
+        role: 'admin',
+        isOnline: true,
+        lastSeenAtMs: Date.now(),
+        typingInRoom: typingRoomId || '',
+        typingUpdatedAtMs: typingRoomId ? Date.now() : 0,
+      });
+    } catch {}
+  };
+
+  relayInFlightMsgIds.add(msgId);
+  let activeOfficialName = 'SUZIKA Official';
+  let activeOfficialAvatarUrl = '';
+  let markedTyping = false;
+
+  try {
+    // Allow direct same-origin /api/smart-chat/ai-reply clients up to 4.5s to claim/reply first (skip delay if client flagged needsServerAiReply)
+    const waitMs = msg.needsServerAiReply ? 200 : 4500;
+    await new Promise((r) => setTimeout(r, waitMs));
+
+    const roomMsgs = await readRoomSmartChatMsgsRestServer(roomId, 30);
+    if (hasAdminReplyAlready(roomMsgs)) {
+      relayHandledMsgIds.add(msgId);
+      return;
+    }
+
+    const existingReplyDoc = await readFirestoreDocFastServer('smartChatMessages', aiReplyDocId);
+    if (existingReplyDoc) {
+      relayHandledMsgIds.add(msgId);
+      return;
+    }
+
+    const freshBanner =
+      (await readFirestoreDocFastServer('settings', 'bannerConfig')) ||
+      (await getActiveBannerConfigForOg().catch(() => null)) ||
+      {};
+
+    if (freshBanner?.suzikaAiAutoReplyEnabled === false) {
+      relayHandledMsgIds.add(msgId);
+      return;
+    }
+
+    activeOfficialName = String(freshBanner?.suzikaOfficialName || '').trim() || 'SUZIKA Official';
+    activeOfficialAvatarUrl =
+      String(freshBanner?.suzikaOfficialAvatarUrl || '').trim() ||
+      String(freshBanner?.linkPreviewImageUrl || '').trim() ||
+      '';
+
+    markedTyping = true;
+    void updateAdminRelayTypingStatus(roomId, activeOfficialName, activeOfficialAvatarUrl);
+
+    const priorHistory = roomMsgs
+      .filter((m) => m && m.roomId === roomId && m.id !== msgId && (Number(m.createdAtMs) || 0) <= msgTs)
+      .sort((a, b) => (Number(a.createdAtMs) || 0) - (Number(b.createdAtMs) || 0))
+      .slice(-14)
+      .filter((m) => typeof m.text === 'string' && m.text.trim())
+      .map((m) => ({
+        role: (m.senderRole === 'admin' ? 'model' : 'user') as 'model' | 'user',
+        text: String(m.text).trim(),
+      }));
+
+    const result = await generateSuzikaAiReply({
+      message: String(msg.text || ''),
+      userName: String(msg.senderName || 'Friend'),
+      imageDataUrl: typeof msg.imageUrl === 'string' ? msg.imageUrl : undefined,
+      officialName: activeOfficialName,
+      personaPrompt: String(freshBanner?.suzikaAiPersonaPrompt || ''),
+      history: priorHistory,
+      appContext: {
+        defaultPrivateVideoCoins: Number(freshBanner?.defaultPrivateVideoCoins) || 50,
+        coinPackagesText: '100 কয়েন = ৫০ টাকা, 250 কয়েন = ১০০ টাকা, 600 কয়েন = ২০০ টাকা, 1500 কয়েন = ৫০০ টাকা',
+      },
+    });
+
+    const replyText = String(result?.reply || '').trim();
+    if (!replyText) return;
+
+    const targetDelayMs = computeHumanReplyDelayMs(String(msg.text || ''), replyText);
+    const elapsedMs = Date.now() - msgTs;
+    const remainingWaitMs = Math.min(8500, Math.max(900, targetDelayMs - elapsedMs));
+    if (remainingWaitMs > 0) {
+      await new Promise((r) => setTimeout(r, remainingWaitMs));
+      const latestCheckMsgs = await readRecentSmartChatMsgsRestServer(25);
+      if (hasAdminReplyAlready(latestCheckMsgs)) {
+        relayHandledMsgIds.add(msgId);
+        return;
+      }
+    }
+
+    const aiReplyDoc = {
+      id: aiReplyDocId,
+      roomId,
+      senderId: 'admin-suzika',
+      senderName: activeOfficialName,
+      senderAvatarUrl: activeOfficialAvatarUrl,
+      senderAvatarText: activeOfficialName.charAt(0).toUpperCase() || 'S',
+      senderRole: 'admin',
+      text: replyText,
+      replyToMsgId: msgId,
+      createdAtMs: Math.max(Date.now(), msgTs + 1),
+      readByAdmin: true,
+      readByUser: false,
+    };
+
+    const saved = await saveFirestoreDocReliableServer('smartChatMessages', aiReplyDocId, aiReplyDoc);
+    if (saved) {
+      relayHandledMsgIds.add(msgId);
+      if (relayHandledMsgIds.size > 500) {
+        const first = relayHandledMsgIds.values().next().value;
+        if (first) relayHandledMsgIds.delete(first);
+      }
+    }
+  } catch (err) {
+    console.warn('Firestore SmartChat AI relay skipped:', (err as any)?.message || err);
+  } finally {
+    relayInFlightMsgIds.delete(msgId);
+    if (markedTyping) {
+      void updateAdminRelayTypingStatus(null, activeOfficialName, activeOfficialAvatarUrl);
+    }
+  }
+}
+
+const relayRoomQueues = new Map<string, Promise<void>>();
+
+function startSmartChatAiRelayWatcher() {
+  if (smartChatRelayStarted) return;
+  smartChatRelayStarted = true;
+
+  const dispatchRelayOrdered = (list: any[]) => {
+    const ordered = [...list].sort((a, b) => (Number(a?.createdAtMs) || 0) - (Number(b?.createdAtMs) || 0));
+    for (const msg of ordered) {
+      const roomId = String(msg?.roomId || '').trim();
+      const msgId = String(msg?.id || '').trim();
+      if (
+        msg?.senderRole === 'user' &&
+        roomId.startsWith('dm-') &&
+        msgId &&
+        !relayHandledMsgIds.has(msgId) &&
+        !relayInFlightMsgIds.has(msgId)
+      ) {
+        const prevQueue = relayRoomQueues.get(roomId) || Promise.resolve();
+        const nextQueue = prevQueue
+          .catch(() => {})
+          .then(() => processRelayAiCandidate(msg, ordered))
+          .finally(() => {
+            if (relayRoomQueues.get(roomId) === nextQueue) {
+              relayRoomQueues.delete(roomId);
+            }
+          });
+        relayRoomQueues.set(roomId, nextQueue);
+      }
+    }
+  };
+
+  let lastRelaySnapshotAt = 0;
+
+  import('firebase/firestore')
+    .then(({ onSnapshot: fsOnSnapshot }) => {
+      const q = query(collection(fbDb, 'smartChatMessages'), orderBy('createdAtMs', 'desc'), limit(15));
+      fsOnSnapshot(
+        q,
+        (snap) => {
+          lastRelaySnapshotAt = Date.now();
+          const list = snap.docs.map((d) => ({ ...d.data(), id: d.id }));
+          dispatchRelayOrdered(list);
+        },
+        () => {}
+      );
+    })
+    .catch(() => {});
+
+  // Quota-safe safety poll (only when Watch stream hasn't delivered an event in 45s)
+  setInterval(async () => {
+    if (Date.now() - lastRelaySnapshotAt < 45_000) return;
+    const list = await readRecentSmartChatMsgsRestServer(5);
+    dispatchRelayOrdered(list);
+  }, 45_000);
+}
+
 app.get('/api/events', (req, res) => {
   ensureServerFirestoreWatcher();
   res.statusCode = 200;
@@ -942,7 +1494,7 @@ app.get('/api/feed', async (req, res) => {
     };
 
     const now = Date.now();
-    if (feedCache && now - feedCache.timestamp < 60000) {
+    if (feedCache && now - feedCache.timestamp < 900_000) {
       return res.json(slicePayload(feedCache.data));
     }
 
@@ -1138,6 +1690,299 @@ app.post('/api/save-banner', async (req, res) => {
   }
 });
 
+// SSRF protection helpers for Featured App / Profile Link metadata fetching
+function isPrivateOrReservedIp(ip: string): boolean {
+  const clean = ip.split('%')[0].trim().toLowerCase();
+  const kind = net.isIP(clean);
+  if (kind === 4) {
+    const parts = clean.split('.').map((n) => parseInt(n, 10));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+  }
+  if (kind === 6) {
+    if (clean === '::' || clean === '::1') return true;
+    if (clean.startsWith('::ffff:')) {
+      return isPrivateOrReservedIp(clean.slice('::ffff:'.length));
+    }
+    if (clean.startsWith('fc') || clean.startsWith('fd')) return true; // fc00::/7 ULA
+    if (/^fe[89ab][0-9a-f]/i.test(clean)) return true; // fe80::/10 link-local
+    if (clean.startsWith('ff')) return true; // multicast
+    return false;
+  }
+  return true;
+}
+
+async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Only HTTP and HTTPS links are allowed.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Embedded credentials in URLs are not allowed.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal'
+  ) {
+    throw new Error('Local or internal hostnames are blocked.');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      throw new Error('Private or loopback IP addresses are blocked.');
+    }
+    return parsed;
+  }
+  const resolved = await dns.promises.lookup(host, { all: true });
+  if (!Array.isArray(resolved) || resolved.length === 0) {
+    throw new Error('Hostname could not be resolved.');
+  }
+  for (const entry of resolved) {
+    if (isPrivateOrReservedIp(entry.address)) {
+      throw new Error('Target resolves to a restricted private network IP.');
+    }
+  }
+  return parsed;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return String(input || '')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractMetaAttribute(tag: string, attrName: string): string {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const m = tag.match(re);
+  return decodeHtmlEntities(m?.[1] ?? m?.[2] ?? m?.[3] ?? '');
+}
+
+function extractHtmlMetadata(html: string, baseUrl: URL) {
+  const metaMap = new Map<string, string>();
+  const metaTags = html.match(/<meta\b[^>]*>/gi) || [];
+  for (const tag of metaTags) {
+    const key = (extractMetaAttribute(tag, 'property') || extractMetaAttribute(tag, 'name')).toLowerCase();
+    const content = extractMetaAttribute(tag, 'content');
+    if (key && content && !metaMap.has(key)) {
+      metaMap.set(key, content);
+    }
+  }
+
+  let titleTag = '';
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (titleMatch?.[1]) {
+    titleTag = decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, ''));
+  }
+
+  let iconHref = '';
+  const linkTags = html.match(/<link\b[^>]*>/gi) || [];
+  for (const tag of linkTags) {
+    const rel = extractMetaAttribute(tag, 'rel').toLowerCase();
+    if (rel === 'icon' || rel === 'shortcut icon' || rel === 'apple-touch-icon') {
+      const href = extractMetaAttribute(tag, 'href');
+      if (href) {
+        iconHref = href;
+        break;
+      }
+    }
+  }
+
+  const resolvePublicAssetUrl = (candidate: string): string => {
+    const raw = (candidate || '').trim();
+    if (!raw) return '';
+    try {
+      const resolved = new URL(raw, baseUrl);
+      if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return '';
+      if (resolved.hostname.toLowerCase() === 'localhost' || net.isIP(resolved.hostname) && isPrivateOrReservedIp(resolved.hostname)) {
+        return '';
+      }
+      return resolved.toString();
+    } catch {
+      return '';
+    }
+  };
+
+  const title =
+    metaMap.get('og:title') ||
+    metaMap.get('twitter:title') ||
+    titleTag ||
+    '';
+  const description =
+    metaMap.get('og:description') ||
+    metaMap.get('twitter:description') ||
+    metaMap.get('description') ||
+    '';
+  const rawImage =
+    metaMap.get('og:image:secure_url') ||
+    metaMap.get('og:image') ||
+    metaMap.get('twitter:image') ||
+    metaMap.get('twitter:image:src') ||
+    iconHref ||
+    '';
+  const imageUrl = resolvePublicAssetUrl(rawImage);
+  const siteName = metaMap.get('og:site_name') || '';
+
+  return { title, description, imageUrl, siteName };
+}
+
+app.post('/api/featured-link/metadata', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawUrlInput = String(req.body?.url || '').trim();
+  if (!rawUrlInput) {
+    return res.status(400).json({ ok: false, error: 'Please provide an HTTP or HTTPS URL.' });
+  }
+
+  const normalized = /^https?:\/\//i.test(rawUrlInput)
+    ? rawUrlInput
+    : rawUrlInput.includes('.') && !rawUrlInput.includes(' ')
+    ? `https://${rawUrlInput.replace(/^\/+/, '')}`
+    : '';
+
+  if (!normalized) {
+    return res.status(400).json({ ok: false, error: 'Invalid URL format. Use https://...' });
+  }
+
+  let validatedUrl: URL;
+  try {
+    validatedUrl = await assertPublicHttpUrl(normalized);
+  } catch (err: any) {
+    return res.status(400).json({ ok: false, error: err?.message || 'Blocked or invalid URL.' });
+  }
+
+  const domain = validatedUrl.hostname.replace(/^www\./i, '');
+  const prettyName = domain
+    .split('.')[0]
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  const defaultTitle = prettyName ? `${prettyName} — Featured Link` : 'Featured Website';
+  const defaultDesc = `Tap Visit Now to open ${domain} in a secure external browser.`;
+
+  try {
+    let currentUrl = validatedUrl;
+    let response: Response | null = null;
+    for (let hop = 0; hop <= 3; hop++) {
+      response = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(5000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.9,bn;q=0.8',
+        },
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location || hop === 3) break;
+        const nextUrl = new URL(location, currentUrl);
+        currentUrl = await assertPublicHttpUrl(nextUrl.toString());
+        continue;
+      }
+      break;
+    }
+
+    if (!response || !response.ok) {
+      return res.json({
+        ok: true,
+        url: validatedUrl.toString(),
+        domain,
+        title: defaultTitle,
+        description: defaultDesc,
+        imageUrl: '',
+        siteName: prettyName || domain,
+        usedFallback: true,
+      });
+    }
+
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('text/html') && !ct.includes('application/xhtml+xml')) {
+      return res.json({
+        ok: true,
+        url: currentUrl.toString(),
+        domain,
+        title: defaultTitle,
+        description: defaultDesc,
+        imageUrl: '',
+        siteName: prettyName || domain,
+        usedFallback: true,
+      });
+    }
+
+    const reader = response.body?.getReader();
+    let html = '';
+    if (reader) {
+      const decoder = new TextDecoder('utf-8');
+      let totalBytes = 0;
+      const MAX_HTML_BYTES = 512 * 1024;
+      while (totalBytes < MAX_HTML_BYTES) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        totalBytes += value.byteLength;
+        html += decoder.decode(value, { stream: true });
+        if (html.toLowerCase().includes('</head>')) break;
+      }
+      reader.cancel().catch(() => {});
+    } else {
+      html = (await response.text()).slice(0, 512 * 1024);
+    }
+
+    const extracted = extractHtmlMetadata(html, currentUrl);
+    const hasMeta = Boolean(extracted.title || extracted.description || extracted.imageUrl);
+
+    return res.json({
+      ok: true,
+      url: currentUrl.toString(),
+      domain: currentUrl.hostname.replace(/^www\./i, ''),
+      title: extracted.title.slice(0, 140) || defaultTitle,
+      description: extracted.description.slice(0, 280) || defaultDesc,
+      imageUrl: extracted.imageUrl,
+      siteName: extracted.siteName || prettyName || domain,
+      usedFallback: !hasMeta,
+    });
+  } catch {
+    return res.json({
+      ok: true,
+      url: validatedUrl.toString(),
+      domain,
+      title: defaultTitle,
+      description: defaultDesc,
+      imageUrl: '',
+      siteName: prettyName || domain,
+      usedFallback: true,
+    });
+  }
+});
+
 // Endpoint to permanently save photo metadata on server
 app.post('/api/save-photo', async (req, res) => {
   try {
@@ -1232,31 +2077,65 @@ app.post('/api/upload-media', (req, res) => {
   }
 });
 
-// Fast raw binary streaming upload endpoint (ideal for large MP4/WebM videos and .apk files)
-app.post('/api/upload-raw', express.raw({ type: '*/*', limit: '250mb' }), (req, res) => {
+// Fast raw binary streaming upload endpoint (zero-RAM disk pipe for long/large MP4/WebM videos up to 1 GB+)
+app.post('/api/upload-raw', (req, res) => {
   try {
     const rawFilename = (req.headers['x-filename'] as string) || `media_${Date.now()}.mp4`;
-    const safeName = path.basename(rawFilename);
-    const buffer = req.body;
+    const safeName = path.basename(rawFilename).replace(/[^a-zA-Z0-9._-]/g, '_') || `media_${Date.now()}.mp4`;
+    if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
+    const targetPath = path.join(uploadsDir, safeName);
+    const writeStream = fs.createWriteStream(targetPath);
+    let receivedBytes = 0;
 
-    if (!buffer || buffer.length === 0) {
-      return res.status(400).json({ error: 'Empty file payload' });
-    }
+    req.on('data', (chunk: Buffer) => {
+      receivedBytes += chunk.length;
+    });
 
-    fs.writeFileSync(path.join(uploadsDir, safeName), buffer);
+    req.on('error', (err) => {
+      try { writeStream.destroy(); } catch {}
+      try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+      if (!res.headersSent) {
+        res.status(500).json({ error: err?.message || 'Raw upload stream failed' });
+      }
+    });
 
-    const distPath = path.join(__dirname, 'dist');
-    if (fs.existsSync(distPath)) {
-      const distUploads = path.join(distPath, 'uploads');
-      if (!fs.existsSync(distUploads)) fs.mkdirSync(distUploads, { recursive: true });
-      fs.writeFileSync(path.join(distUploads, safeName), buffer);
-    }
+    writeStream.on('error', (err) => {
+      try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+      if (!res.headersSent) {
+        res.status(500).json({ error: err?.message || 'Disk write failed' });
+      }
+    });
 
-    feedCache = null;
-    return res.json({ success: true, url: `/uploads/${safeName}` });
+    writeStream.on('finish', () => {
+      if (receivedBytes === 0) {
+        try { if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath); } catch {}
+        if (!res.headersSent) {
+          res.status(400).json({ error: 'Empty file payload' });
+        }
+        return;
+      }
+
+      try {
+        const distPath = path.join(__dirname, 'dist');
+        if (fs.existsSync(distPath)) {
+          const distUploads = path.join(distPath, 'uploads');
+          if (!fs.existsSync(distUploads)) fs.mkdirSync(distUploads, { recursive: true });
+          fs.copyFileSync(targetPath, path.join(distUploads, safeName));
+        }
+      } catch {}
+
+      feedCache = null;
+      if (!res.headersSent) {
+        res.json({ success: true, url: `/uploads/${safeName}`, sizeBytes: receivedBytes });
+      }
+    });
+
+    req.pipe(writeStream);
   } catch (err: any) {
     console.error('Server raw upload error:', err);
-    return res.status(500).json({ error: err.message || 'Raw upload failed' });
+    if (!res.headersSent) {
+      res.status(500).json({ error: err.message || 'Raw upload failed' });
+    }
   }
 });
 
@@ -1328,115 +2207,166 @@ app.delete('/api/video/:id', async (req, res) => {
   }
 });
 
-// Production static assets serving
+// Dev Vite middleware or Production static assets serving
+const isViteDev = process.env.VITE_DEV_SERVER === '1';
 const distPath = path.join(__dirname, 'dist');
 
-if (fs.existsSync(distPath)) {
-  // Serve static files from dist with proper MIME types for manifest, icons & SW
-  app.use(
-    express.static(distPath, {
-      index: false,
-      setHeaders: (res, filePath) => {
-        if (filePath.endsWith('manifest.webmanifest') || filePath.endsWith('manifest.json')) {
-          res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-          res.setHeader('Cache-Control', 'no-cache');
-        } else if (filePath.endsWith('sw.js')) {
-          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
-          res.setHeader('Service-Worker-Allowed', '/');
-          res.setHeader('Cache-Control', 'no-cache');
-        } else if (filePath.endsWith('link-preview-v4.jpg') || filePath.endsWith('og-image.png')) {
-          res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
-        }
+async function startServer() {
+  if (isViteDev) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR !== 'true',
       },
-    })
-  );
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distPath)) {
+    // Serve static files from dist with proper MIME types for manifest, icons & SW
+    app.use(
+      express.static(distPath, {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('manifest.webmanifest') || filePath.endsWith('manifest.json')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.endsWith('sw.js')) {
+            res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+            res.setHeader('Service-Worker-Allowed', '/');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`) && /\.(js|css|woff2)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (
+            filePath.endsWith('link-preview-v5.jpg') ||
+            filePath.endsWith('link-preview-imo.jpg') ||
+            filePath.endsWith('link-preview-v4.jpg') ||
+            filePath.endsWith('og-image.png')
+          ) {
+            res.setHeader('Cache-Control', 'public, max-age=300, must-revalidate');
+          }
+        },
+      })
+    );
 
-  const distIndexPath = path.join(distPath, 'index.html');
-  const escapeHtmlAttr = (s: string) =>
-    s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const sendBrandedHtml = async (req: express.Request, res: express.Response) => {
-    try {
-      let html = fs.readFileSync(distIndexPath, 'utf-8');
-      const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-      const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
-      const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-      const origin = envOrigin || (rawHost ? `${rawProto}://${rawHost}` : '');
+    // Never serve SPA index.html for missing hashed /assets/*.js or *.css chunks
+    app.use('/assets', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).send('Asset not found');
+    });
 
-      const sMatch = req.path.match(/^\/s\/([a-zA-Z0-9._-]+)/);
-      const variantId = (sMatch?.[1] || String(req.query?.p || '')).trim();
-      const variant = variantId ? await getPreviewLinkById(variantId).catch(() => null) : null;
-      const banner = await getActiveBannerConfigForOg().catch(() => null);
+    const distIndexPath = path.join(distPath, 'index.html');
+    const escapeHtmlAttr = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const sendBrandedHtml = async (req: express.Request, res: express.Response) => {
+      try {
+        let html = fs.readFileSync(distIndexPath, 'utf-8');
+        const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+        const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+        const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+        const rawOrigin = envOrigin || (rawHost ? `${rawProto}://${rawHost}` : '');
+        const origin =
+          !rawOrigin || rawOrigin.includes('ais-dev-') || rawOrigin.includes('ais-pre-')
+            ? 'https://suzikacallpic-live.web.app'
+            : rawOrigin;
 
-      const customImg = String(variant?.imageUrl || banner?.linkPreviewImageUrl || '').trim();
-      const customTitle = String(variant?.title || banner?.linkPreviewTitle || '').trim();
-      const customDesc = String(variant?.description || banner?.linkPreviewDescription || '').trim();
-      const verNum = variant?.createdAtMs || banner?.linkPreviewUpdatedAt || '';
-      const ver = verNum ? `?v=${verNum}` : '';
+        const isImoRoute = req.path === '/imo' || req.path === '/imo/';
+        const sMatch = req.path.match(/^\/s\/([a-zA-Z0-9._-]+)/);
+        const variantId = (sMatch?.[1] || String(req.query?.p || '')).trim();
+        const variant = variantId ? await getPreviewLinkById(variantId).catch(() => null) : null;
+        const banner = await getActiveBannerConfigForOg().catch(() => null);
 
-      if (origin) {
-        const ogImageAbs = customImg
-          ? customImg.startsWith('data:')
-            ? variant && variantId
-              ? `${origin}/api/og-preview/${encodeURIComponent(variantId)}.jpg${ver}`
-              : `${origin}/api/og-preview.jpg${ver}`
+        const customImg = isImoRoute
+          ? ''
+          : String(variant?.imageUrl || banner?.linkPreviewImageUrl || '').trim();
+        const customTitle = String(variant?.title || banner?.linkPreviewTitle || '').trim();
+        const customDesc = String(variant?.description || banner?.linkPreviewDescription || '').trim();
+        const verNum = variant?.createdAtMs || banner?.linkPreviewUpdatedAt || '';
+        const ver = verNum ? `?v=${verNum}` : '';
+
+        if (origin) {
+          const ogImageAbs = isImoRoute
+            ? `${origin}/link-preview-imo.jpg`
             : customImg
-          : `${origin}/link-preview-v4.jpg${ver}`;
-        const canonicalHref = variantId ? `${origin}/s/${encodeURIComponent(variantId)}` : `${origin}/`;
-        html = html
-          .replace('<!-- CANONICAL_TAG -->', `<link rel="canonical" href="${escapeHtmlAttr(canonicalHref)}" />`)
-          .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${escapeHtmlAttr(ogImageAbs)}" />`)
-          .replace(/<meta property="og:image" content="[^"]*" \/>/, `<meta property="og:image" content="${escapeHtmlAttr(ogImageAbs)}" />`)
-          .replace(/<meta property="og:image:secure_url" content="[^"]*" \/>/, `<meta property="og:image:secure_url" content="${escapeHtmlAttr(ogImageAbs)}" />`)
-          .replace(/<meta name="twitter:image" content="[^"]*" \/>/, `<meta name="twitter:image" content="${escapeHtmlAttr(ogImageAbs)}" />`)
-          .replace(/"image":\s*"[^"]*"/, `"image": "${escapeHtmlAttr(ogImageAbs)}"`);
+            ? customImg.startsWith('data:')
+              ? variant && variantId
+                ? `${origin}/api/og-preview/${encodeURIComponent(variantId)}.jpg${ver}`
+                : `${origin}/api/og-preview.jpg${ver}`
+              : customImg
+            : `${origin}/link-preview-v5.jpg${ver}`;
+          const canonicalHref = isImoRoute
+            ? `${origin}/imo`
+            : variantId
+            ? `${origin}/s/${encodeURIComponent(variantId)}`
+            : `${origin}/`;
+          html = html
+            .replace(/<!-- CANONICAL_TAG -->|<link rel="canonical" href="[^"]*" \/>/, `<link rel="canonical" href="${escapeHtmlAttr(canonicalHref)}" />`)
+            .replace(/<meta property="og:url" content="[^"]*" \/>/, `<meta property="og:url" content="${escapeHtmlAttr(canonicalHref)}" />`)
+            .replace(/<link rel="image_src" href="[^"]*" \/>/, `<link rel="image_src" href="${escapeHtmlAttr(ogImageAbs)}" />`)
+            .replace(/<meta property="og:image" content="[^"]*" \/>/, `<meta property="og:image" content="${escapeHtmlAttr(ogImageAbs)}" />`)
+            .replace(/<meta property="og:image:secure_url" content="[^"]*" \/>/, `<meta property="og:image:secure_url" content="${escapeHtmlAttr(ogImageAbs)}" />`)
+            .replace(/<meta name="twitter:image" content="[^"]*" \/>/, `<meta name="twitter:image" content="${escapeHtmlAttr(ogImageAbs)}" />`)
+            .replace(/"image":\s*"[^"]*"/, `"image": "${escapeHtmlAttr(ogImageAbs)}"`);
+          if (isImoRoute) {
+            html = html
+              .replace(/<meta property="og:image:width" content="[^"]*" \/>/, `<meta property="og:image:width" content="1200" />`)
+              .replace(/<meta property="og:image:height" content="[^"]*" \/>/, `<meta property="og:image:height" content="630" />`);
+          }
+        }
+        if (customTitle) {
+          const safeT = escapeHtmlAttr(customTitle);
+          html = html
+            .replace(/<title>[^<]*<\/title>/, `<title>${safeT}</title>`)
+            .replace(/<meta property="og:title" content="[^"]*" \/>/, `<meta property="og:title" content="${safeT}" />`)
+            .replace(/<meta name="twitter:title" content="[^"]*" \/>/, `<meta name="twitter:title" content="${safeT}" />`);
+        }
+        if (customDesc) {
+          const safeD = escapeHtmlAttr(customDesc);
+          html = html
+            .replace(/<meta property="og:description"[\s\S]*?content="[^"]*"\s*\/>/, `<meta property="og:description" content="${safeD}" />`)
+            .replace(/<meta name="twitter:description"[\s\S]*?content="[^"]*"\s*\/>/, `<meta name="twitter:description" content="${safeD}" />`);
+        }
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.send(html);
+      } catch {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.sendFile(distIndexPath);
       }
-      if (customTitle) {
-        const safeT = escapeHtmlAttr(customTitle);
-        html = html
-          .replace(/<title>[^<]*<\/title>/, `<title>${safeT}</title>`)
-          .replace(/<meta property="og:title" content="[^"]*" \/>/, `<meta property="og:title" content="${safeT}" />`)
-          .replace(/<meta name="twitter:title" content="[^"]*" \/>/, `<meta name="twitter:title" content="${safeT}" />`);
-      }
-      if (customDesc) {
-        const safeD = escapeHtmlAttr(customDesc);
-        html = html
-          .replace(/<meta property="og:description"[\s\S]*?content="[^"]*"\s*\/>/, `<meta property="og:description" content="${safeD}" />`)
-          .replace(/<meta name="twitter:description"[\s\S]*?content="[^"]*"\s*\/>/, `<meta name="twitter:description" content="${safeD}" />`);
-      }
-      res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.send(html);
-    } catch {
-      res.sendFile(distIndexPath);
-    }
-  };
+    };
 
-  // Explicit root route "/" and SPA fallback serve SUZIKA Call Pic with full absolute OG tags
-  app.get('/', sendBrandedHtml);
-  app.get('*', sendBrandedHtml);
-} else {
-  // Graceful fallback if dist is building
-  app.get('*', (_req, res) => {
-    res.status(200).send(`
-      <!DOCTYPE html>
-      <html>
-        <head>
-          <meta charset="utf-8">
-          <title>SUZIKA Call Pic</title>
-          <meta name="viewport" content="width=device-width, initial-scale=1">
-          <link rel="icon" href="/favicon.ico?v=4" sizes="any">
-        </head>
-        <body style="background:#080a12;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-          <div style="text-align:center;">
-            <img src="/pwa-192x192.png?v=4" alt="SUZIKA Call Pic" style="width:76px;height:76px;border-radius:18px;margin:0 auto 14px;display:block;" />
-            <h1 style="color:#ff35bb;margin:0 0 8px;">SUZIKA Call Pic</h1>
-            <p style="color:#9da4b8;font-size:14px;">Ready to deploy. Run <code>npm run build</code> to generate production bundle.</p>
-          </div>
-        </body>
-      </html>
-    `);
+    // Explicit root route "/" and SPA fallback serve SUZIKA Call Pic with full absolute OG tags
+    app.get('/', sendBrandedHtml);
+    app.get('*', sendBrandedHtml);
+  } else {
+    // Graceful fallback if dist is building
+    app.get('*', (_req, res) => {
+      res.status(200).send(`
+        <!DOCTYPE html>
+        <html>
+          <head>
+            <meta charset="utf-8">
+            <title>SUZIKA Call Pic</title>
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <link rel="icon" href="/favicon.ico?v=4" sizes="any">
+          </head>
+          <body style="background:#080a12;color:#fff;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+            <div style="text-align:center;">
+              <img src="/pwa-192x192.png?v=4" alt="SUZIKA Call Pic" style="width:76px;height:76px;border-radius:18px;margin:0 auto 14px;display:block;" />
+              <h1 style="color:#ff35bb;margin:0 0 8px;">SUZIKA Call Pic</h1>
+              <p style="color:#9da4b8;font-size:14px;">Ready to deploy. Run <code>npm run build</code> to generate production bundle.</p>
+            </div>
+          </body>
+        </html>
+      `);
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SUZIKA Call Pic server running at http://0.0.0.0:${PORT}`);
+    ensureServerFirestoreWatcher();
+    startSmartChatAiRelayWatcher();
   });
 }
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`SUZIKA Call Pic server running at http://0.0.0.0:${PORT}`);
-});
+void startServer();

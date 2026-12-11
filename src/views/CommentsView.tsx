@@ -1,8 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { MessageSquareHeart, Heart, Send, Reply, Sparkles, Smile } from 'lucide-react';
 import { CommunityComment, UserProfile, AppBannerConfig } from '../types';
 import { soundFX } from '../utils/audio';
 import { AdBanner } from '../components/AdBanner';
+import { AutoScrollSentinel } from '../components/AutoScrollSentinel';
 
 interface CommentsViewProps {
   comments: CommunityComment[];
@@ -28,6 +29,11 @@ export const CommentsView: React.FC<CommentsViewProps> = ({
   const [activeReplyId, setActiveReplyId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState('');
   const [filterTag, setFilterTag] = useState<string>('All');
+  const [visibleCount, setVisibleCount] = useState(30);
+
+  useEffect(() => {
+    setVisibleCount(30);
+  }, [filterTag]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -145,7 +151,7 @@ export const CommentsView: React.FC<CommentsViewProps> = ({
 
       {/* Comments List */}
       <div className="space-y-3">
-        {filteredComments.map((comment) => (
+        {filteredComments.slice(0, visibleCount).map((comment) => (
           <div
             key={comment.id}
             className="p-4 rounded-2xl bg-[#111522] border border-[#252a3d] hover:border-[#353c58] transition-colors"
@@ -250,6 +256,13 @@ export const CommentsView: React.FC<CommentsViewProps> = ({
           </div>
         ))}
       </div>
+
+      <AutoScrollSentinel
+        hasMore={filteredComments.length > visibleCount}
+        onLoadMore={() => setVisibleCount((c) => Math.min(filteredComments.length, c + 30))}
+        label="আরও কমেন্ট অটোমেটিক লোড হচ্ছে..."
+        remainingCount={Math.max(0, filteredComments.length - visibleCount)}
+      />
 
       {/* Bottom Ad Banner */}
       <AdBanner slotName="comments-bottom" format="banner" config={bannerConfig} />

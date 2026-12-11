@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Play, Smartphone, Sparkles } from 'lucide-react';
 import { AppBannerConfig } from '../types';
+import { DEFAULT_BANNER_CONFIG } from '../data/initialData';
+import { buildBannerAdsterraSrcDoc, resolveBannerAdsterraConfig } from '../utils/adsterraTagParser';
 
 interface GoogleAdSlotProps {
   slotName?: string;
@@ -65,26 +67,36 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
 
   const webAdScriptUrl = (config?.webAdScriptUrl || '').trim() || 'https://bicea.org/14/093a72dbe61f55a96cba26f6e5414547';
 
-  // Extract a valid Adsterra Zone Key ONLY (32-char hex or key inside <script> tag); never mangle an http(s) SmartLink URL into a fake key
-  const rawBannerKeyInput = (config?.adsterraBannerKey || '').trim();
-  const adsterraBannerKey = useMemo(() => {
-    if (!rawBannerKeyInput) return '';
-    if (rawBannerKeyInput.includes('<script')) {
-      const m = rawBannerKeyInput.match(/['"]?key['"]?\s*:\s*['"]([a-zA-Z0-9_-]{12,64})['"]/);
-      return m?.[1] || '';
-    }
-    if (/^https?:\/\//i.test(rawBannerKeyInput)) {
-      const m = rawBannerKeyInput.match(/\/([a-f0-9]{20,64})(?:[/?#]|$)/i);
-      return m?.[1] || '';
-    }
-    const cleaned = rawBannerKeyInput.replace(/[^a-zA-Z0-9_-]/g, '');
-    return /^[a-f0-9]{16,64}$/i.test(cleaned) ? cleaned : '';
-  }, [rawBannerKeyInput]);
+  const isInfeedSlot = format === 'infeed' || format === 'rectangle';
+  const rawTagInput = (
+    (isInfeedSlot
+      ? config?.adsterraBanner300Tag || config?.adsterraBannerKey || config?.adsterraBanner320Tag
+      : config?.adsterraBanner320Tag || config?.adsterraBannerKey) ||
+    DEFAULT_BANNER_CONFIG.adsterraBanner320Tag ||
+    ''
+  ).trim();
+  const resolvedBannerTag = useMemo(
+    () => (rawTagInput ? resolveBannerAdsterraConfig(rawTagInput, 'd116591f3d2e03ba5d0c1b3a572d79d1') : null),
+    [rawTagInput]
+  );
+
+  const iframeWidth =
+    resolvedBannerTag?.kind === 'snippet' && resolvedBannerTag.width
+      ? resolvedBannerTag.width
+      : isInfeedSlot && config?.adsterraBanner300Tag?.trim()
+      ? 300
+      : 320;
+  const iframeHeight =
+    resolvedBannerTag?.kind === 'snippet' && resolvedBannerTag.height
+      ? resolvedBannerTag.height
+      : isInfeedSlot && config?.adsterraBanner300Tag?.trim()
+      ? 250
+      : 50;
 
   const rawBannerImageUrl = (config?.webBannerImageUrl || '').trim();
   const webSmartLinkUrl = (config?.webSmartLinkUrl || '').trim();
-  const fallbackUrlFromKey = /^https?:\/\//i.test(rawBannerKeyInput) && !adsterraBannerKey ? rawBannerKeyInput : '';
-  const webBannerClickUrl = (config?.webBannerClickUrl || webSmartLinkUrl || fallbackUrlFromKey || '').trim();
+  const fallbackDirectUrl = resolvedBannerTag?.kind === 'direct_link' ? resolvedBannerTag.url : '';
+  const webBannerClickUrl = (config?.webBannerClickUrl || webSmartLinkUrl || fallbackDirectUrl || '').trim();
   const hasExternalLink = Boolean(webBannerClickUrl && webBannerClickUrl.startsWith('http'));
 
   // Only treat webBannerImageUrl as a direct image if it is a real image (not a duplicate SmartLink redirect page)
@@ -210,11 +222,15 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
   useEffect(() => {
     setAdsterraEmpty(false);
     setBannerImgFailed(false);
-  }, [adsterraBannerKey, rawBannerImageUrl]);
+  }, [resolvedBannerTag?.keyHash, rawBannerImageUrl]);
 
   useEffect(() => {
     const handleMsg = (event: MessageEvent) => {
-      if (event.data && event.data.type === 'suzika-adsterra-slot-empty' && event.data.id === adsterraFrameId) {
+      if (
+        event.data &&
+        (event.data.type === 'suzika-ad-slot-blocked' || event.data.type === 'suzika-adsterra-slot-empty') &&
+        event.data.id === adsterraFrameId
+      ) {
         setAdsterraEmpty(true);
       }
     };
@@ -222,48 +238,41 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
     return () => window.removeEventListener('message', handleMsg);
   }, [adsterraFrameId]);
 
-  // Isolated srcDoc for Adsterra Banner (320x50 or 300x250) with automatic empty/blocked detection
+  // Isolated srcDoc for Adsterra Banner (320x50 or 300x250) with automatic empty/blocked detection & strict size lock
   const adsterraIframeDoc = useMemo(() => {
-    if (!adsterraBannerKey) return '';
-    const isRect = format === 'infeed' || format === 'rectangle';
-    const w = isRect ? 300 : 320;
-    const h = isRect ? 250 : 50;
-    return `<!doctype html><html><body style="margin:0;padding:0;background:transparent;display:flex;align-items:center;justify-content:center;overflow:hidden;">
-<script>
-  (function(){
-    var done = false;
-    function notifyEmpty(){
-      if(done) return;
-      done = true;
-      try{ window.parent.postMessage({type:'suzika-adsterra-slot-empty',id:'${adsterraFrameId}'},'*'); }catch(e){}
+    if (!resolvedBannerTag || resolvedBannerTag.kind === 'direct_link') return '';
+    if (resolvedBannerTag.kind === 'zone_key' && !resolvedBannerTag.zoneKey) return '';
+    return buildBannerAdsterraSrcDoc(adsterraFrameId, resolvedBannerTag, iframeWidth, iframeHeight);
+  }, [resolvedBannerTag, iframeWidth, iframeHeight, adsterraFrameId]);
+
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const [wrapperWidth, setWrapperWidth] = useState<number>(320);
+
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    const update = () => {
+      if (el.clientWidth > 0) setWrapperWidth(el.clientWidth);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
     }
-    window.__suzikaAdErr = notifyEmpty;
-    setTimeout(function(){
-      if(done) return;
-      var hasEl = false;
-      var els = document.querySelectorAll('iframe,img,a,ins,video');
-      for(var i=0;i<els.length;i++){
-        var r = els[i].getBoundingClientRect();
-        if(r.width >= 30 && r.height >= 20){ hasEl = true; break; }
-      }
-      if(!hasEl) notifyEmpty();
-    }, 3400);
-  })();
-</script>
-<script type="text/javascript">atOptions={'key':'${adsterraBannerKey}','format':'iframe','height':${h},'width':${w},'params':{}};</script>
-<script type="text/javascript" src="https://bicea.org/22/${adsterraBannerKey}" onerror="window.__suzikaAdErr && window.__suzikaAdErr()"></script>
-</body></html>`;
-  }, [adsterraBannerKey, format, adsterraFrameId]);
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   if (!isEnabled) {
     return null;
   }
 
   const promoCopy = SLOT_PROMO_COPY[slotName] || {
-    kicker: hasExternalLink ? 'Sponsored · Adsterra Partner' : 'SUZIKA · Mobile Showcase',
-    title: title || config?.sponsorTitle || 'এক্সক্লুসিভ গ্যালারি ও ভিডিও রিলস',
-    subtitle: subtitle || config?.sponsorSubtitle || 'দ্রুততম অভিজ্ঞতার জন্য অফিশিয়াল Android APK ব্যবহার করুন',
-    cta: ctaText || (hasExternalLink ? 'অফার দেখুন' : 'ওপেন করুন'),
+    kicker: hasExternalLink ? 'Sponsored' : 'SUZIKA',
+    title: title || config?.sponsorTitle || 'Sponsored Partner Offer',
+    subtitle: subtitle || config?.sponsorSubtitle || '',
+    cta: ctaText || 'দেখুন',
   };
 
   const handleInternalFallbackClick = () => {
@@ -276,14 +285,15 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
 
   const isCompact = format === 'compact';
   const isInfeed = format === 'infeed' || format === 'rectangle';
+  const isSlimBanner = iframeHeight <= 60;
 
-  // For ultra-compact sticky areas (like footer sticky bar above bottom nav):
-  // If AdSense didn't fill AND no custom banner/Adsterra key/SmartLink is configured, stay completely collapsed
-  // so it never clutters the mobile bottom viewport!
-  const showAdsterraIframe = Boolean(!adsenseFilled && adsterraBannerKey && !adsterraEmpty);
+  const showAdsterraIframe = Boolean(!adsenseFilled && adsterraIframeDoc && !adsterraEmpty);
   const showBannerImage = Boolean(!adsenseFilled && !showAdsterraIframe && webBannerImageUrl && webBannerClickUrl);
   const hasRealWebAdOrSponsor = adsenseFilled || showAdsterraIframe || showBannerImage || hasExternalLink;
-  if (isCompact && !hasRealWebAdOrSponsor && !isTestMode) {
+
+  // Collapse cleanly when blocked/empty and there's no external link/image fallback (except explicit modal slots)
+  const isModalSlot = slotName.includes('reward') || slotName.includes('fullscreen');
+  if (!hasRealWebAdOrSponsor && !isTestMode && !isModalSlot) {
     return (
       adsenseClient.startsWith('ca-pub-') && adsenseSlot ? (
         <div className="h-0 overflow-hidden opacity-0 pointer-events-none" aria-hidden="true">
@@ -302,22 +312,27 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
     );
   }
 
+  if (adsterraIframeDoc && adsterraEmpty && !adsenseFilled && !showBannerImage && !hasExternalLink) {
+    return null;
+  }
+
+  const slotMaxHeightClass = isCompact || isSlimBanner ? 'max-h-[60px]' : isInfeed ? 'max-h-[264px]' : 'max-h-[100px]';
+  const scale = wrapperWidth > 0 ? Math.min(isSlimBanner ? 1.25 : 1.1, Math.max(0.75, wrapperWidth / iframeWidth)) : 1;
+  const scaledHeight = isSlimBanner
+    ? Math.min(58, Math.max(46, Math.round(iframeHeight * scale)))
+    : Math.min(iframeHeight + 8, Math.max(200, Math.round(iframeHeight * scale)));
+
   return (
-    <div className={`my-2.5 w-full max-w-full overflow-hidden ${className}`}>
+    <div className={`my-1.5 w-full max-w-full ${slotMaxHeightClass} overflow-hidden ${className}`}>
       {/* Hidden AdSense probe until Google actually serves an ad; expands automatically when filled */}
       {adsenseClient && adsenseClient.startsWith('ca-pub-') && adsenseSlot && (
         <div
           className={
             adsenseFilled
-              ? 'w-full max-w-full overflow-hidden rounded-2xl bg-[#111524] border border-[#252a3d] p-2 text-center mb-2'
+              ? 'w-full max-w-2xl mx-auto overflow-hidden rounded-xl bg-[#0d111d] border border-[#252a3d] text-center'
               : 'h-0 overflow-hidden opacity-0 pointer-events-none'
           }
         >
-          {adsenseFilled && (
-            <div className="text-[10px] text-[#9da4b8] tracking-wide mb-1">
-              Sponsored · Google Ad
-            </div>
-          )}
           <ins
             key={`${adsenseClient}-${adsenseSlot}-${slotName}`}
             ref={insRef}
@@ -331,60 +346,61 @@ export const GoogleAdSlot: React.FC<GoogleAdSlotProps> = ({
         </div>
       )}
 
-      {/* Priority 2: Adsterra Live Banner Zone (iframe 320x50 or 300x250) */}
+      {/* Priority 2: Adsterra Live Banner Zone (clean overflow-locked frame, zero extra stacked header text) */}
       {showAdsterraIframe && (
-        <div className="w-full max-w-full overflow-hidden rounded-2xl bg-[#111524] border border-[#252a3d] p-2 flex flex-col items-center justify-center gap-1.5">
-          <div className="w-full flex items-center justify-between px-1 text-[10px] text-[#9da4b8]">
-            <span>Sponsored · Adsterra Network</span>
-            {hasExternalLink && (
-              <a
-                href={webBannerClickUrl}
-                target="_blank"
-                rel="noopener noreferrer sponsored"
-                className="text-[#00d2ff] hover:underline font-medium"
-              >
-                Partner Offer
-              </a>
-            )}
+        <div
+          ref={wrapperRef}
+          style={{ height: `${scaledHeight}px`, maxHeight: isSlimBanner ? '58px' : '260px' }}
+          className="w-full max-w-2xl mx-auto rounded-xl sm:rounded-2xl overflow-hidden border border-[#252a3d] bg-[#0d111d] flex items-center justify-center shadow-sm"
+        >
+          <div
+            style={{
+              width: `${iframeWidth}px`,
+              height: `${iframeHeight}px`,
+              maxHeight: `${iframeHeight}px`,
+              transform: `scale(${scale})`,
+              transformOrigin: 'center center',
+              flexShrink: 0,
+              overflow: 'hidden',
+            }}
+            className="flex items-center justify-center"
+          >
+            <iframe
+              title={`adsterra-${slotName}`}
+              srcDoc={adsterraIframeDoc}
+              scrolling="no"
+              frameBorder={0}
+              sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-top-navigation-by-user-activation"
+              width={iframeWidth}
+              height={iframeHeight}
+              className="border-0 overflow-hidden block bg-transparent"
+              style={{ width: `${iframeWidth}px`, height: `${iframeHeight}px` }}
+            />
           </div>
-          <iframe
-            title={`adsterra-${slotName}`}
-            srcDoc={adsterraIframeDoc}
-            sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-top-navigation-by-user-activation"
-            width={isInfeed ? 300 : 320}
-            height={isInfeed ? 250 : 50}
-            className="border-0 overflow-hidden max-w-full rounded-lg bg-[#0b0e18]"
-          />
         </div>
       )}
 
-      {/* Priority 3: Direct Uploaded / Partner Banner Image */}
+      {/* Priority 3: Direct Uploaded / Partner Banner Image (clean, no stacked label) */}
       {showBannerImage && (
         <a
           href={webBannerClickUrl}
           target="_blank"
           rel="noopener noreferrer sponsored"
-          className="block w-full max-w-full overflow-hidden rounded-2xl bg-[#111524] border border-[#252a3d] hover:border-[#ff35bb]/50 transition-colors p-1.5"
+          className="block w-full max-w-2xl mx-auto overflow-hidden rounded-xl sm:rounded-2xl bg-[#0d111d] border border-[#252a3d] hover:border-[#ff35bb]/50 transition-colors"
         >
-          <div className="flex items-center justify-between px-2 pb-1 text-[10px] text-[#9da4b8]">
-            <span>Sponsored</span>
-            <span className="inline-flex items-center gap-0.5 text-[#00d2ff]">
-              Visit <ArrowUpRight className="w-3 h-3" />
-            </span>
-          </div>
           <img
             src={webBannerImageUrl}
             alt="Sponsored Banner"
             referrerPolicy="no-referrer"
             loading="lazy"
             onError={() => setBannerImgFailed(true)}
-            className={`w-full rounded-xl object-cover ${isCompact ? 'max-h-14' : isInfeed ? 'max-h-48' : 'max-h-28'}`}
+            className={`w-full object-cover ${isCompact || isSlimBanner ? 'h-[52px] max-h-[58px]' : isInfeed ? 'max-h-48' : 'max-h-24'}`}
           />
         </a>
       )}
 
-      {/* Priority 4: Sleek Compact Branded / Adsterra SmartLink Banner (Zero Empty Void!) */}
-      {!adsenseFilled && !showAdsterraIframe && !showBannerImage && (
+      {/* Priority 4: Sleek Compact Direct Link Card when fallback link is configured */}
+      {!adsenseFilled && !showAdsterraIframe && !showBannerImage && (hasExternalLink || isModalSlot) && (
         isCompact ? (
           hasExternalLink ? (
             <a

@@ -19,9 +19,11 @@ import {
   FileText,
   CheckCheck,
   Flame,
-  Coins
+  Coins,
+  Clock
 } from 'lucide-react';
 import { CategoryType, PhotoItem, VideoItem, UserProfile, PrivateGalleryName, PrivateVideoItem } from '../types';
+import { FREE_PREVIEW_PRESETS } from '../utils/privatePreview';
 import { PRIVATE_GALLERIES } from '../data/initialData';
 import { soundFX } from '../utils/audio';
 import { compressImageFile, preparePhotoForUpload, PreparedPhotoUpload } from '../utils/imageCompressor';
@@ -29,6 +31,7 @@ import { extractVideoMeta, parseYouTubeUrl, saveLocalVideoBlob } from '../utils/
 import { generateInitialLikes } from '../utils/formatters';
 import { uploadMediaToServer, MAX_INLINE_VIDEO_BYTES, blobToDataUrl } from '../utils/mediaUploader';
 import { uploadVideoToFirestoreChunks } from '../utils/cloudMediaStore';
+import { AutoScrollSentinel } from './AutoScrollSentinel';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -51,6 +54,7 @@ interface UploadModalProps {
   nextVideoSlotNumber?: number;
   nextPrivateSlotNumber?: number;
   defaultPrivateCoinPrice?: number;
+  defaultPrivateFreePreviewSeconds?: number;
   userProfile: UserProfile;
   onNavigateTab?: (tab: any) => void;
   stayInAdmin?: boolean;
@@ -101,6 +105,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   nextVideoSlotNumber,
   nextPrivateSlotNumber = 1,
   defaultPrivateCoinPrice = 50,
+  defaultPrivateFreePreviewSeconds = 2,
   userProfile,
   onNavigateTab,
   stayInAdmin = false,
@@ -112,6 +117,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [uploadTarget, setUploadTarget] = useState<'public' | 'private'>('public');
   const [privateTargetGalleries, setPrivateTargetGalleries] = useState<PrivateGalleryName[]>(['Global Adult']);
   const [privateCoinCost, setPrivateCoinCost] = useState<string>(String(defaultPrivateCoinPrice || 50));
+  const [privateFreePreviewInput, setPrivateFreePreviewInput] = useState<string>('default');
 
   useEffect(() => {
     setPrivateCoinCost(String(defaultPrivateCoinPrice || 50));
@@ -132,6 +138,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   // Batch mode state
   const [batchQueue, setBatchQueue] = useState<BatchItem[]>([]);
   const [visibleQueueCount, setVisibleQueueCount] = useState(25);
+  const queueScrollRef = useRef<HTMLDivElement>(null);
   const [batchGlobalCategory, setBatchGlobalCategory] = useState<CategoryType>('Glamour');
   const [batchGlobalTags, setBatchGlobalTags] = useState('SUZIKA, Hot, 2026');
   const [showMultiUrlInput, setShowMultiUrlInput] = useState(false);
@@ -608,13 +615,13 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               let fileSizeBytes: number | undefined;
 
               if (item.file) {
-                if (item.file || item.blob) {
+                if ((item.file || item.blob) && item.file.size <= 80 * 1024 * 1024) {
                   saveLocalVideoBlob(pvId, (item.blob || item.file)!).catch(() => {});
                 }
 
                 // Extract thumbnail & duration IN PARALLEL while uploading video data to cloud
                 const metaPromise = !videoThumb
-                  ? extractVideoMeta(item.file, 900).catch(() => null)
+                  ? extractVideoMeta(item.file, 2500).catch(() => null)
                   : Promise.resolve(null);
 
                 const uploadPromise =
@@ -636,11 +643,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                             message: `Private #${assignedSlot}: ${msg} (${completedCount}/${videoQueue.length} সম্পন্ন)`,
                           });
                         },
-                        4
+                        6
                       ).then((res) => ({
                         url: res.streamUrl,
-                        isChunked: true,
-                        totalChunks: res.totalChunks,
+                        isChunked: res.totalChunks > 0,
+                        totalChunks: res.totalChunks > 0 ? res.totalChunks : undefined,
                         sizeBytes: res.sizeBytes,
                       }));
 
@@ -663,6 +670,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 }
               }
 
+              const customFreePreviewSeconds =
+                privateFreePreviewInput !== 'default'
+                  ? Math.max(0, Math.floor(Number(privateFreePreviewInput) || 0))
+                  : undefined;
+
               const newPv: PrivateVideoItem = {
                 id: pvId,
                 slotNumber: assignedSlot,
@@ -674,6 +686,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 fallbackGradient: 'linear-gradient(135deg, #f43f5e, #f97316)',
                 duration: videoDuration,
                 coinPrice: coinCost,
+                ...(customFreePreviewSeconds !== undefined ? { freePreviewSeconds: customFreePreviewSeconds } : {}),
                 author: userProfile.name || 'Suzika VIP',
                 views: 1,
                 likes: generateInitialLikes(assignedSlot),
@@ -708,7 +721,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
         if (succeededCount === 0) {
           setErrorMessage(
-            lastFailureMsg || 'কোনো ভিডিও আপলোড করা যায়নি (প্রতি ভিডিও সর্বোচ্চ 40 MB হতে হবে)।'
+            lastFailureMsg || 'কোনো ভিডিও আপলোড করা যায়নি (প্রতি ভিডিও সর্বোচ্চ 500 MB হতে পারবে)।'
           );
           setBatchProgress(null);
           return;
@@ -842,12 +855,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             const videoId = item.id.startsWith('video-') ? item.id : `video-${Date.now()}-${i}-${Math.random().toString(36).substr(2, 6)}`;
 
             if (item.file) {
-              if (item.file || item.blob) {
+              if ((item.file || item.blob) && item.file.size <= 80 * 1024 * 1024) {
                 saveLocalVideoBlob(videoId, (item.blob || item.file)!).catch(() => {});
               }
 
               const metaPromise = !videoThumb
-                ? extractVideoMeta(item.file, 900).catch(() => null)
+                ? extractVideoMeta(item.file, 2500).catch(() => null)
                 : Promise.resolve(null);
 
               const uploadPromise =
@@ -869,11 +882,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           message: `ভিডিও #${assignedSlot}: ${msg}`,
                         });
                       },
-                      4
+                      6
                     ).then((res) => ({
                       url: res.streamUrl,
-                      isChunked: true,
-                      totalChunks: res.totalChunks,
+                      isChunked: res.totalChunks > 0,
+                      totalChunks: res.totalChunks > 0 ? res.totalChunks : undefined,
                       sizeBytes: res.sizeBytes,
                     }));
 
@@ -1084,8 +1097,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               (_pct, msg) => setCompressionNotice(msg)
             );
             finalVideoUrl = cloudRes.streamUrl;
-            isCloudChunked = true;
-            cloudChunkCount = cloudRes.totalChunks;
+            isCloudChunked = cloudRes.totalChunks > 0;
+            cloudChunkCount = cloudRes.totalChunks > 0 ? cloudRes.totalChunks : undefined;
             fileSizeBytes = cloudRes.sizeBytes;
           }
 
@@ -1400,6 +1413,51 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           className="w-28 bg-[#161a2b] border border-amber-500/30 focus:border-amber-400 rounded-lg px-2.5 py-1 text-xs text-amber-300 font-bold text-center focus:outline-none"
                         />
                       </div>
+
+                      <div className="space-y-1.5 pt-1 border-t border-[#252a3d]">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="text-[11px] text-[#9da4b8] flex items-center gap-1">
+                            <Clock className="w-3.5 h-3.5 text-[#00d2ff]" />
+                            <span>ফ্রি প্রিভিউ সময়:</span>
+                          </label>
+                          <span className="text-[10px] font-bold text-[#00d2ff]">
+                            {privateFreePreviewInput === 'default'
+                              ? `গ্লোবাল (${defaultPrivateFreePreviewSeconds}s)`
+                              : Number(privateFreePreviewInput) <= 0
+                              ? '0s (ফ্রি প্লে বন্ধ)'
+                              : `${privateFreePreviewInput}s ফ্রি`}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setPrivateFreePreviewInput('default')}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                              privateFreePreviewInput === 'default'
+                                ? 'bg-[#00d2ff] text-black border-transparent'
+                                : 'bg-[#161a2b] text-[#9da4b8] border-[#252a3d]'
+                            }`}
+                          >
+                            গ্লোবাল ({defaultPrivateFreePreviewSeconds}s)
+                          </button>
+                          {FREE_PREVIEW_PRESETS.map((sec) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => setPrivateFreePreviewInput(String(sec))}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                                privateFreePreviewInput === String(sec)
+                                  ? sec === 0
+                                    ? 'bg-red-500 text-white border-transparent'
+                                    : 'bg-[#ff35bb] text-white border-transparent'
+                                  : 'bg-[#161a2b] text-[#9da4b8] border-[#252a3d]'
+                              }`}
+                            >
+                              {sec}s
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1422,7 +1480,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                 </div>
                 <p className="text-[11px] text-[#b8c2d8] leading-relaxed">
                   {uploadTarget === 'private'
-                    ? 'ডিভাইস থেকে Ctrl + A চেপে একাধিক ভিডিও সিলেক্ট করুন। সব ভিডিও ব্লার থাকবে — ইউজাররা প্রথম ২ সেকেন্ড ফ্রি দেখার পর আপনার নির্ধারিত Coin দিয়ে আনলক করবে।'
+                    ? 'ডিভাইস থেকে Ctrl + A চেপে একাধিক ভিডিও সিলেক্ট করুন। সব ভিডিও ব্লার থাকবে — আপনার সেট করা ফ্রি সময় (০ বা ১–৬০ সেকেন্ড) অনুযায়ী চলার পর Coin দিয়ে আনলক হবে।'
                     : `ডিভাইসের গ্যালারি বা ফোল্ডার থেকে একসাথে একাধিক ছবি এবং ভিডিও নির্বাচন করুন। প্রতিটি মিডিয়ার জন্য স্বয়ংক্রিয়ভাবে পরবর্তী ধারাবাহিক স্লট নম্বর বরাদ্দ হবে (যেমন: ফটো Slot #${basePhotoSlot}, #${basePhotoSlot + 1}... / ভিডিও Slot #${baseVideoSlot}...) এবং স্থায়ীভাবে ক্লাউডে সেভ হবে।`}
                 </p>
               </div>
@@ -1597,7 +1655,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   </div>
 
                   {/* List of items in queue (windowed for instant UI with 100+ files, no heavy <video> tags) */}
-                  <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                  <div ref={queueScrollRef} className="space-y-2 max-h-56 overflow-y-auto pr-1">
                     {(() => {
                       let pCounter = basePhotoSlot;
                       let vCounter = baseVideoSlot;
@@ -1724,15 +1782,15 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                             );
                           })}
 
-                          {batchQueue.length > visibleQueueCount && (
-                            <button
-                              type="button"
-                              onClick={() => setVisibleQueueCount((c) => c + 30)}
-                              className="w-full py-2 rounded-xl bg-[#161a2b] hover:bg-[#20263f] border border-[#252a3d] text-xs font-bold text-[#00d2ff] transition-colors"
-                            >
-                              আরও দেখুন ({batchQueue.length - visibleQueueCount}টি বাকি)
-                            </button>
-                          )}
+                          <AutoScrollSentinel
+                            hasMore={batchQueue.length > visibleQueueCount}
+                            onLoadMore={() => setVisibleQueueCount((c) => Math.min(batchQueue.length, c + 30))}
+                            label="আরও ফাইল লোড হচ্ছে..."
+                            remainingCount={Math.max(0, batchQueue.length - visibleQueueCount)}
+                            rootMargin="180px 0px"
+                            scrollContainerRef={queueScrollRef}
+                            className="py-2"
+                          />
                         </>
                       );
                     })()}
@@ -2223,8 +2281,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                           } else {
                             const cloudRes = await uploadVideoToFirestoreChunks(videoId, rawFileOrBlob, item.title);
                             finalVideoUrl = cloudRes.streamUrl;
-                            isCloudChunked = true;
-                            cloudChunkCount = cloudRes.totalChunks;
+                            isCloudChunked = cloudRes.totalChunks > 0;
+                            cloudChunkCount = cloudRes.totalChunks > 0 ? cloudRes.totalChunks : undefined;
                             fileSizeBytes = cloudRes.sizeBytes;
                           }
                         }

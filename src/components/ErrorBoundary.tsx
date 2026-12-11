@@ -1,5 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RefreshCw, Home, Trash2 } from 'lucide-react';
+import { isChunkLoadError, recoverFromStaleChunk } from '../utils/lazyWithRetry';
 
 interface Props {
   children: ReactNode;
@@ -24,6 +25,9 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('ErrorBoundary caught an error:', error, errorInfo);
+    if (isChunkLoadError(error)) {
+      recoverFromStaleChunk().catch(() => {});
+    }
     this.setState({ errorInfo });
   }
 
@@ -42,6 +46,12 @@ export class ErrorBoundary extends Component<Props, State> {
         window.indexedDB.deleteDatabase('zuzika_persistent_db_v1');
         window.indexedDB.deleteDatabase('zuzika_persistent_db');
       }
+      if (typeof window !== 'undefined' && 'caches' in window) {
+        window.caches.keys().then((keys) => Promise.all(keys.map((k) => window.caches.delete(k)))).catch(() => {});
+      }
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistrations().then((regs) => Promise.all(regs.map((r) => r.unregister()))).catch(() => {});
+      }
     } catch {
       // ignore
     }
@@ -49,7 +59,14 @@ export class ErrorBoundary extends Component<Props, State> {
   };
 
   private handleSimpleReload = () => {
-    window.location.reload();
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      globalThis.caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((k) => globalThis.caches.delete(k))))
+        .finally(() => globalThis.location.reload());
+      return;
+    }
+    globalThis.location.reload();
   };
 
   public render() {

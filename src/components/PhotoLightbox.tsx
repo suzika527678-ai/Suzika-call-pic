@@ -2,7 +2,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import { X, Heart, Download, Share2, MessageSquare, ChevronLeft, ChevronRight, Send, Check, MessageCircle, Edit3, Trash2, Upload, Save, Sparkles, Lock, Award, Loader2, Coins } from 'lucide-react';
 import { PhotoItem, UserProfile, CategoryType, AppBannerConfig } from '../types';
 import { soundFX } from '../utils/audio';
-import { AdBanner } from './AdBanner';
 import { BannerAd320x50 } from './BannerAd320x50';
 import { preparePhotoForUpload } from '../utils/imageCompressor';
 import { triggerPhotoDownloadWithWatermark, DEFAULT_PHOTO_WATERMARK_TEXT } from '../utils/downloadHelper';
@@ -398,7 +397,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
         {/* Sidebar Info & Comments (Right Side) */}
         <div className="w-full flex-1 min-h-0 md:flex-none md:w-[360px] shrink-0 flex flex-col bg-[#111522] border-t md:border-t-0 md:border-l border-[#252a3d] p-4 overflow-y-auto">
           {/* 1. Top 320x50 Banner Ad (below photo / above title) */}
-          <BannerAd320x50 placement="lightbox-top" className="mt-0 mb-3" />
+          <BannerAd320x50 placement="lightbox-top" config={bannerConfig} className="mt-0 mb-3" />
 
           {/* Header Title & Author */}
           <div className="border-b border-[#252a3d] pb-3">
@@ -494,9 +493,6 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
             </div>
           )}
 
-          {/* 2. Middle 320x50 Banner Ad (between action buttons and Tags & Info) */}
-          <BannerAd320x50 placement="lightbox-mid" className="my-2.5" />
-
           {/* Photo Meta Tags */}
           <div className="py-3 border-y border-[#252a3d]">
             <div className="text-[11px] font-semibold text-[#9da4b8] mb-1.5">Tags & Info</div>
@@ -542,9 +538,6 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
               )}
             </div>
 
-            {/* Ad Banner inside sidebar */}
-            <AdBanner slotName={`lightbox-${photo.id}`} format="compact" config={bannerConfig} />
-
             {/* Comment Form */}
             <form onSubmit={handleCommentSubmit} className="mt-2 pt-2 border-t border-[#252a3d] flex gap-1.5">
               <input
@@ -563,8 +556,8 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
               </button>
             </form>
 
-            {/* 3. Bottom 320x50 Banner Ad (bottom of comments / info panel) */}
-            <BannerAd320x50 placement="lightbox-bottom" className="mt-3 mb-0" />
+            {/* Bottom 320x50 Banner Ad */}
+            <BannerAd320x50 placement="lightbox-bottom" config={bannerConfig} className="mt-3 !mb-0" />
           </div>
         </div>
       </div>

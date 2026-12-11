@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect, Suspense } from 'react';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import {
   TabType,
   CategoryType,
@@ -14,44 +15,67 @@ import {
   AdminMessage,
   AppBannerConfig,
   UserAccount,
+  GuestVisitor,
   PrivateGalleryName,
   PrivateVideoItem,
   CoinPackage,
   CoinRechargeRequest,
+  PaymentNumberRequest,
+  SmartChatMessage,
+  SmartChatParticipantStatus,
+  FeaturedAppLinkConfig,
 } from './types';
-import { INITIAL_PHOTOS, INITIAL_VIDEOS, INITIAL_COMMENTS, INITIAL_PROFILE, INITIAL_MESSAGES, DEFAULT_BANNER_CONFIG, REAL_ADMOB_CONFIG } from './data/initialData';
-import { db, firebaseConfig, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, query, where } from './firebase';
+import { INITIAL_PHOTOS, INITIAL_VIDEOS, INITIAL_COMMENTS, INITIAL_PROFILE, INITIAL_MESSAGES, DEFAULT_BANNER_CONFIG, REAL_ADMOB_CONFIG, COIN_PACKAGES } from './data/initialData';
+import { db, firebaseConfig, collection, doc, featuredAppLinkDoc, handleFirestoreError, OperationType, onSnapshot, setDoc, updateDoc, deleteDoc, query, where, orderBy, limit } from './firebase';
 import { Header } from './components/Header';
 import { Navigation } from './components/Navigation';
 import { HomeView } from './views/HomeView';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import { SmartChatWidget } from './components/SmartChatWidget';
 import { formatExactDateTime } from './utils/formatters';
+import { computeHumanReplyDelayMs } from './utils/chatTiming';
+import {
+  GUEST_FREE_SMS_LIMIT,
+  ACCOUNT_FREE_SMS_LIMIT,
+  COIN_COST_PER_SMS,
+  DeviceChatQuotaDoc,
+  StoredDeviceBoundAccount,
+  ChatQuotaStatus,
+  UserLoginResult,
+  getOrCreateDeviceId,
+  saveStoredDeviceBoundAccount,
+  getStoredGuestSmsUsed,
+  saveStoredGuestSmsUsed,
+  getStoredAccountFreeSmsUsed,
+  saveStoredAccountFreeSmsUsed,
+  resolveDeviceBoundAccount,
+} from './utils/deviceAccountGuard';
 
-const GalleryView = lazy(() => import('./views/GalleryView').then((m) => ({ default: m.GalleryView })));
-const VideoView = lazy(() => import('./views/VideoView').then((m) => ({ default: m.VideoView })));
-const PrivateGalleryView = lazy(() => import('./views/PrivateGalleryView').then((m) => ({ default: m.PrivateGalleryView })));
-const CommentsView = lazy(() => import('./views/CommentsView').then((m) => ({ default: m.CommentsView })));
-const ProfileView = lazy(() => import('./views/ProfileView').then((m) => ({ default: m.ProfileView })));
-const AdminDashboardView = lazy(() => import('./views/AdminDashboardView').then((m) => ({ default: m.AdminDashboardView })));
+import { GalleryView } from './views/GalleryView';
+import { VideoView } from './views/VideoView';
+import { PrivateGalleryView } from './views/PrivateGalleryView';
+import { CommentsView } from './views/CommentsView';
+import { ProfileView } from './views/ProfileView';
+const AdminDashboardView = lazyWithRetry(() => import('./views/AdminDashboardView').then((m) => ({ default: m.AdminDashboardView })));
 
-const PhotoLightbox = lazy(() => import('./components/PhotoLightbox').then((m) => ({ default: m.PhotoLightbox })));
-const VideoPlayerModal = lazy(() => import('./components/VideoPlayerModal').then((m) => ({ default: m.VideoPlayerModal })));
-const UploadModal = lazy(() => import('./components/UploadModal').then((m) => ({ default: m.UploadModal })));
-const NotificationDrawer = lazy(() => import('./components/NotificationDrawer').then((m) => ({ default: m.NotificationDrawer })));
-const LoginModal = lazy(() => import('./components/LoginModal').then((m) => ({ default: m.LoginModal })));
-const RewardedAdModal = lazy(() => import('./components/RewardedAdModal').then((m) => ({ default: m.RewardedAdModal })));
-const MobileInstallModal = lazy(() => import('./components/MobileInstallModal').then((m) => ({ default: m.MobileInstallModal })));
-const TimedFullscreenAdModal = lazy(() => import('./components/TimedFullscreenAdModal').then((m) => ({ default: m.TimedFullscreenAdModal })));
-const AdsterraInterstitialModal = lazy(() => import('./components/AdsterraInterstitialModal').then((m) => ({ default: m.AdsterraInterstitialModal })));
-const DownloadFullscreenAdModal = lazy(() => import('./components/DownloadFullscreenAdModal').then((m) => ({ default: m.DownloadFullscreenAdModal })));
-const PrivateVideoModal = lazy(() => import('./components/PrivateVideoModal').then((m) => ({ default: m.PrivateVideoModal })));
-const CoinRechargeModal = lazy(() => import('./components/CoinRechargeModal').then((m) => ({ default: m.CoinRechargeModal })));
-const AdminPinModal = lazy(() => import('./components/AdminPinModal').then((m) => ({ default: m.AdminPinModal })));
+const PhotoLightbox = lazyWithRetry(() => import('./components/PhotoLightbox').then((m) => ({ default: m.PhotoLightbox })));
+const VideoPlayerModal = lazyWithRetry(() => import('./components/VideoPlayerModal').then((m) => ({ default: m.VideoPlayerModal })));
+const UploadModal = lazyWithRetry(() => import('./components/UploadModal').then((m) => ({ default: m.UploadModal })));
+const NotificationDrawer = lazyWithRetry(() => import('./components/NotificationDrawer').then((m) => ({ default: m.NotificationDrawer })));
+const LoginModal = lazyWithRetry(() => import('./components/LoginModal').then((m) => ({ default: m.LoginModal })));
+const RewardedAdModal = lazyWithRetry(() => import('./components/RewardedAdModal').then((m) => ({ default: m.RewardedAdModal })));
+const MobileInstallModal = lazyWithRetry(() => import('./components/MobileInstallModal').then((m) => ({ default: m.MobileInstallModal })));
+const TimedFullscreenAdModal = lazyWithRetry(() => import('./components/TimedFullscreenAdModal').then((m) => ({ default: m.TimedFullscreenAdModal })));
+const AdsterraInterstitialModal = lazyWithRetry(() => import('./components/AdsterraInterstitialModal').then((m) => ({ default: m.AdsterraInterstitialModal })));
+const DownloadFullscreenAdModal = lazyWithRetry(() => import('./components/DownloadFullscreenAdModal').then((m) => ({ default: m.DownloadFullscreenAdModal })));
+const PrivateVideoModal = lazyWithRetry(() => import('./components/PrivateVideoModal').then((m) => ({ default: m.PrivateVideoModal })));
+const CoinRechargeModal = lazyWithRetry(() => import('./components/CoinRechargeModal').then((m) => ({ default: m.CoinRechargeModal })));
+const AdminPinModal = lazyWithRetry(() => import('./components/AdminPinModal').then((m) => ({ default: m.AdminPinModal })));
 import { usePWAInstall } from './hooks/usePWAInstall';
 import { shouldShowAndroidApkPopup, dismissAndroidApkPopup } from './utils/deviceDetection';
 import { soundFX } from './utils/audio';
 import { LogOut, Crown } from 'lucide-react';
-import { AdBanner } from './components/AdBanner';
+import { BannerAd320x50 } from './components/BannerAd320x50';
 import { deleteLocalVideoBlob, saveLocalVideoBlob } from './utils/videoStorage';
 import { formatLikes } from './utils/formatters';
 import {
@@ -80,7 +104,14 @@ import {
   fetchAllMediaPaginatedFromFirestore,
   saveDocToFirestoreReliable,
   fetchBannerConfigFromFirestore,
+  fetchFeaturedAppLinkFromFirestore,
 } from './utils/cloudMediaStore';
+import {
+  DEFAULT_FEATURED_APP_LINK,
+  isSafeImageSource,
+  normalizeFeaturedAppLinkConfig,
+  normalizeSafeHttpUrl,
+} from './utils/safeUrl';
 import { preloadShareLogoFile } from './utils/share';
 import { isVideoLocked, isCoinLockedVideo, getMediaCoinPrice } from './utils/unlockStore';
 import { isLikelyVastUrl, parseAdsterraTag } from './utils/adsterraTagParser';
@@ -131,6 +162,24 @@ function safeCacheMediaLight<T extends Record<string, any>>(key: string, items: 
       return;
     } catch {}
   }
+}
+
+function normalizePhoneDigits(raw: string): string {
+  const bengaliDigits = '০১২৩৪৫৬৭৮৯';
+  const ascii = String(raw || '').replace(/[০-৯]/g, (ch) => String(bengaliDigits.indexOf(ch)));
+  return ascii.replace(/[^0-9]/g, '');
+}
+
+function detectVisitorDevice(): { device: string; platform: string } {
+  if (typeof navigator === 'undefined') return { device: 'Unknown', platform: 'Web' };
+  const ua = navigator.userAgent || '';
+  if (/android/i.test(ua)) return { device: 'Android Mobile', platform: 'Android' };
+  if (/iPhone|iPad|iPod/i.test(ua)) return { device: 'iPhone / iOS', platform: 'iOS' };
+  if (/Mobile/i.test(ua)) return { device: 'Mobile Browser', platform: 'Mobile' };
+  if (/Windows/i.test(ua)) return { device: 'Windows PC', platform: 'Windows' };
+  if (/Mac/i.test(ua)) return { device: 'Mac Desktop', platform: 'macOS' };
+  if (/Linux/i.test(ua)) return { device: 'Linux PC', platform: 'Linux' };
+  return { device: 'Desktop / Web', platform: 'Web' };
 }
 
 export default function App() {
@@ -200,9 +249,30 @@ export default function App() {
   const [selectedPrivateVideo, setSelectedPrivateVideo] = useState<PrivateVideoItem | null>(null);
   const [selectedPrivateGallery, setSelectedPrivateGallery] = useState<PrivateGalleryName | 'All'>('Global Adult');
   const [isCoinRechargeOpen, setIsCoinRechargeOpen] = useState(false);
-  const [adminRequestedSection, setAdminRequestedSection] = useState<'overview' | 'private' | undefined>(undefined);
+  const [adminRequestedSection, setAdminRequestedSection] = useState<'overview' | 'private' | 'telegram' | 'featured_link' | undefined>(undefined);
   const [isUploadOpen, setIsUploadOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [isSmartChatOpen, setIsSmartChatOpen] = useState(false);
+  const [smartChatMessages, setSmartChatMessages] = useState<SmartChatMessage[]>([]);
+  const [smartChatStatuses, setSmartChatStatuses] = useState<SmartChatParticipantStatus[]>([]);
+  const [aiReplyingRoomId, setAiReplyingRoomId] = useState<string | null>(null);
+  const [aiReplyError, setAiReplyError] = useState<string | null>(null);
+  const inFlightAiMsgIdsRef = React.useRef<Set<string>>(new Set());
+  const inFlightAiByRoomRef = React.useRef<Map<string, Set<string>>>(new Map());
+  const aiRoomQueueRef = React.useRef<Map<string, Promise<void>>>(new Map());
+  const recentChatSendSigRef = React.useRef<{ sig: string; ts: number }>({ sig: '', ts: 0 });
+  const isSmartChatOpenRef = React.useRef(isSmartChatOpen);
+  isSmartChatOpenRef.current = isSmartChatOpen;
+  const smartChatMessagesRef = React.useRef(smartChatMessages);
+  smartChatMessagesRef.current = smartChatMessages;
+  const [requestedSmartChatTarget, setRequestedSmartChatTarget] = useState<{
+    roomId: string;
+    displayName?: string;
+    avatarUrl?: string;
+    avatarText?: string;
+    phone?: string;
+    seq: number;
+  } | null>(null);
   const [isGlobalLoginModalOpen, setIsGlobalLoginModalOpen] = useState(false);
   const [loginPromptReason, setLoginPromptReason] = useState<string | null>(null);
   const pendingLoginActionRef = React.useRef<(() => void) | null>(null);
@@ -327,12 +397,26 @@ export default function App() {
           adsenseClientId: parsed.adsenseClientId || DEFAULT_BANNER_CONFIG.adsenseClientId,
           adsenseBannerSlot: parsed.adsenseBannerSlot || DEFAULT_BANNER_CONFIG.adsenseBannerSlot,
           adsenseInfeedSlot: parsed.adsenseInfeedSlot || DEFAULT_BANNER_CONFIG.adsenseInfeedSlot,
+          adsterraBanner320Tag: (parsed.adsterraBanner320Tag || '').trim() || DEFAULT_BANNER_CONFIG.adsterraBanner320Tag,
+          heroPromotions: Array.isArray(parsed.heroPromotions) ? parsed.heroPromotions : [],
         };
         return merged;
       }
       return DEFAULT_BANNER_CONFIG;
     } catch {
       return DEFAULT_BANNER_CONFIG;
+    }
+  });
+
+  const [featuredAppLink, setFeaturedAppLink] = useState<FeaturedAppLinkConfig>(() => {
+    try {
+      const saved = localStorage.getItem('zuzika_featured_app_link_v1');
+      if (saved) {
+        return normalizeFeaturedAppLinkConfig(JSON.parse(saved), DEFAULT_FEATURED_APP_LINK);
+      }
+      return DEFAULT_FEATURED_APP_LINK;
+    } catch {
+      return DEFAULT_FEATURED_APP_LINK;
     }
   });
 
@@ -371,6 +455,8 @@ export default function App() {
     }
   });
 
+  const [guestVisitors, setGuestVisitors] = useState<GuestVisitor[]>([]);
+
   const [privateVideos, setPrivateVideos] = useState<PrivateVideoItem[]>(() => {
     try {
       const saved = localStorage.getItem('zuzika_private_videos_v1');
@@ -391,6 +477,28 @@ export default function App() {
     }
   });
 
+  const [paymentNumberRequests, setPaymentNumberRequests] = useState<PaymentNumberRequest[]>(() => {
+    try {
+      const saved = localStorage.getItem('zuzika_payment_num_requests_v1');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const deviceId = React.useMemo(() => getOrCreateDeviceId(), []);
+  const [cloudDeviceQuota, setCloudDeviceQuota] = useState<DeviceChatQuotaDoc | null>(null);
+  const [guestSmsUsed, setGuestSmsUsed] = useState<number>(() => getStoredGuestSmsUsed());
+  const [accountFreeSmsUsed, setAccountFreeSmsUsed] = useState<number>(() =>
+    getStoredAccountFreeSmsUsed()
+  );
+
+  const deviceBoundAccount = React.useMemo(
+    () => resolveDeviceBoundAccount(deviceId, cloudDeviceQuota, registeredUsers),
+    [deviceId, cloudDeviceQuota, registeredUsers]
+  );
+
   const [notifications, setNotifications] = useState<Array<{ id: string; type: 'admin' | 'comment' | 'like'; title: string; message: string; time: string }>>([
     {
       id: 'notif-1',
@@ -408,19 +516,35 @@ export default function App() {
 
     const normalizeBannerConfig = (
       raw: Partial<AppBannerConfig>,
-      prev?: AppBannerConfig
+      prev?: AppBannerConfig,
+      isAuthoritativeServer = false
     ): AppBannerConfig => {
+      if (
+        !isAuthoritativeServer &&
+        prev &&
+        typeof prev.updatedAtMs === 'number' &&
+        typeof raw.updatedAtMs === 'number' &&
+        raw.updatedAtMs < prev.updatedAtMs
+      ) {
+        return prev;
+      }
       const isProd = raw.isTestMode !== true;
       return {
         ...DEFAULT_BANNER_CONFIG,
         ...(prev || {}),
         ...raw,
+        adsterraBanner320Tag: (raw.adsterraBanner320Tag || '').trim() || DEFAULT_BANNER_CONFIG.adsterraBanner320Tag,
         admobAppId: isProd && raw.admobAppId?.includes('3940256099942544') ? REAL_ADMOB_CONFIG.appId : (raw.admobAppId || REAL_ADMOB_CONFIG.appId),
         admobBannerUnitId: isProd && raw.admobBannerUnitId?.includes('3940256099942544') ? REAL_ADMOB_CONFIG.bannerUnitId : (raw.admobBannerUnitId || REAL_ADMOB_CONFIG.bannerUnitId),
         admobInterstitialUnitId: isProd && raw.admobInterstitialUnitId?.includes('3940256099942544') ? REAL_ADMOB_CONFIG.interstitialUnitId : (raw.admobInterstitialUnitId || REAL_ADMOB_CONFIG.interstitialUnitId),
         admobRewardedUnitId: isProd && raw.admobRewardedUnitId?.includes('3940256099942544') ? REAL_ADMOB_CONFIG.rewardedUnitId : (raw.admobRewardedUnitId || REAL_ADMOB_CONFIG.rewardedUnitId),
         admobAppOpenUnitId: isProd && raw.admobAppOpenUnitId?.includes('3940256099942544') ? REAL_ADMOB_CONFIG.bannerUnitId : (raw.admobAppOpenUnitId || REAL_ADMOB_CONFIG.bannerUnitId),
         admobNativeUnitId: isProd && raw.admobNativeUnitId?.includes('3940256099942544') ? REAL_ADMOB_CONFIG.bannerUnitId : (raw.admobNativeUnitId || REAL_ADMOB_CONFIG.bannerUnitId),
+        heroPromotions: Array.isArray(raw.heroPromotions)
+          ? raw.heroPromotions
+          : Array.isArray(prev?.heroPromotions)
+          ? prev.heroPromotions
+          : [],
       };
     };
 
@@ -511,9 +635,14 @@ export default function App() {
             if (feedPv.length > 0) {
               setPrivateVideos((prev) => {
                 const map = new Map<string, PrivateVideoItem>();
-                feedPv.forEach((pv) => map.set(pv.id, pv));
                 prev.forEach((pv) => {
-                  if (!map.has(pv.id) && !deletedVideoIdsRef.current.has(pv.id)) map.set(pv.id, pv);
+                  if (!deletedVideoIdsRef.current.has(pv.id)) map.set(pv.id, pv);
+                });
+                feedPv.forEach((pv) => {
+                  const existing = map.get(pv.id);
+                  if (!existing || (Number(pv.updatedAtMs) || 0) >= (Number(existing.updatedAtMs) || 0)) {
+                    map.set(pv.id, pv);
+                  }
                 });
                 const merged = Array.from(map.values());
                 merged.sort(sortMediaNewestFirst);
@@ -556,7 +685,7 @@ export default function App() {
               const payload = JSON.parse(evt.data || '{}');
               if (payload.type === 'banner_updated' && payload.bannerConfig) {
                 const raw = payload.bannerConfig as Partial<AppBannerConfig>;
-                setBannerConfig((prev) => normalizeBannerConfig(raw, prev));
+                setBannerConfig((prev) => normalizeBannerConfig(raw, prev, true));
               } else if (payload.type === 'photo_deleted' && payload.id) {
                 purgeDeletedFromLocalState([payload.id], []);
               } else if (payload.type === 'video_deleted' && payload.id) {
@@ -630,6 +759,10 @@ export default function App() {
       gallery: data.gallery || 'Global Adult',
       galleries: Array.isArray(data.galleries) ? data.galleries : undefined,
       coinPrice: typeof data.coinPrice === 'number' ? data.coinPrice : 50,
+      freePreviewSeconds:
+        typeof data.freePreviewSeconds === 'number' && data.freePreviewSeconds >= 0
+          ? Math.floor(data.freePreviewSeconds)
+          : undefined,
       slotNumber: typeof data.slotNumber === 'number' ? data.slotNumber : 1,
     } as PrivateVideoItem);
 
@@ -692,37 +825,61 @@ export default function App() {
     // STAGE 1: Only run REST bootstrap on cold first-ever visit (when local cache is empty)
     // so repeat visits rely on Firestore SDK persistentLocalCache + delta onSnapshot (saves ~85% daily quota reads).
     let hasCachedPhotos = false;
+    let hasRecentPhotoArchive = false;
     let hasCachedVideos = false;
+    let hasCachedPrivateVideos = false;
     try {
       hasCachedPhotos = Boolean(localStorage.getItem('zuzika_photos_v4'));
+      const photoSyncedAt = Number(localStorage.getItem('zuzika_photos_archive_synced_v1') || '0');
+      hasRecentPhotoArchive =
+        hasCachedPhotos && photoSyncedAt > 0 && Date.now() - photoSyncedAt < 2 * 60 * 60 * 1000;
       hasCachedVideos = Boolean(localStorage.getItem('zuzika_videos_v4'));
+      const pvSyncedAt = Number(localStorage.getItem('zuzika_pv_archive_synced_v1') || '0');
+      hasCachedPrivateVideos = pvSyncedAt > 0 && Date.now() - pvSyncedAt < 15 * 60 * 1000;
     } catch {}
 
-    if (!hasCachedPhotos) {
-      fetchTopMediaFastFromFirestore<Record<string, any>>('photos', 12)
-        .then((docs) => {
-          if (!photosSnapshotFromServer) mergeTopPhotos(docs);
-        })
-        .catch(() => {});
-    }
+    // Instant 150ms Cloud REST sync on boot for Admin settings & newest media
+    // (critical for in-app browsers like imo/Facebook where WebChannel takes longer)
+    fetchBannerConfigFromFirestore()
+      .then((rawBanner) => {
+        if (!active || !rawBanner) return;
+        markServerAlive();
+        setBannerConfig((prev) => normalizeBannerConfig(rawBanner as Partial<AppBannerConfig>, prev, true));
+      })
+      .catch(() => {});
 
-    if (!hasCachedVideos) {
-      fetchTopMediaFastFromFirestore<Record<string, any>>('videos', 12)
-        .then((docs) => {
-          if (!videosSnapshotFromServer) mergeTopVideos(docs);
-        })
-        .catch(() => {});
-    }
+    fetchFeaturedAppLinkFromFirestore()
+      .then((rawFeatured) => {
+        if (!active || !rawFeatured) return;
+        markServerAlive();
+        setFeaturedAppLink((prev) =>
+          normalizeFeaturedAppLinkConfig(rawFeatured as Partial<FeaturedAppLinkConfig>, prev, true)
+        );
+      })
+      .catch(() => {});
 
-    // Fallback paginated REST fetch ONLY if Firestore SDK server snapshot hasn't arrived after 3.5s on an empty cache
+    fetchTopMediaFastFromFirestore<Record<string, any>>('photos', !hasCachedPhotos ? 12 : 6)
+      .then((docs) => {
+        if (!photosSnapshotFromServer) mergeTopPhotos(docs);
+      })
+      .catch(() => {});
+
+    fetchTopMediaFastFromFirestore<Record<string, any>>('videos', !hasCachedVideos ? 12 : 6)
+      .then((docs) => {
+        if (!videosSnapshotFromServer) mergeTopVideos(docs);
+      })
+      .catch(() => {});
+
+    // Paginated REST fetch loads the full photo archive smoothly in 25-doc chunks
+    // after the initial Watch handshake completes (avoids multi-megabyte Watch stalls)
     const paginatedPhotosTimer = window.setTimeout(() => {
-      if (!active || photosSnapshotFromServer || hasCachedPhotos) return;
+      if (!active || hasRecentPhotoArchive) return;
       const accumulatedIds = new Set<string>();
       fetchAllMediaPaginatedFromFirestore<Record<string, any>>(
         'photos',
         25,
         (pageDocs, isDone) => {
-          if (!active || photosSnapshotFromServer) return;
+          if (!active) return;
           const pagePhotos = pageDocs
             .map((d) => normalizePhotoItem(d, d.id))
             .filter((p) => isAuthenticUserPhoto(p) && !deletedPhotoIdsRef.current.has(p.id));
@@ -730,37 +887,111 @@ export default function App() {
           if (pagePhotos.length === 0 && !isDone) return;
           setPhotos((prev) => {
             const map = new Map<string, PhotoItem>();
-            if (isDone && accumulatedIds.size > 0) {
-              prev.forEach((p) => {
-                if (accumulatedIds.has(p.id)) map.set(p.id, p);
-              });
-            } else {
-              prev.forEach((p) => {
-                if (!deletedPhotoIdsRef.current.has(p.id)) map.set(p.id, p);
-              });
-            }
+            prev.forEach((p) => {
+              if (!deletedPhotoIdsRef.current.has(p.id)) {
+                if (!isDone || accumulatedIds.has(p.id) || (Number(p.slotNumber) || 0) >= 300) {
+                  map.set(p.id, p);
+                }
+              }
+            });
             pagePhotos.forEach((p) => {
               const existing = map.get(p.id);
-              map.set(p.id, existing && !p.imageUrl && existing.imageUrl ? { ...p, imageUrl: existing.imageUrl } : p);
+              if (
+                !existing ||
+                (Number(p.updatedAtMs) || 0) >= (Number(existing.updatedAtMs) || 0)
+              ) {
+                map.set(
+                  p.id,
+                  existing && !p.imageUrl && existing.imageUrl
+                    ? { ...p, imageUrl: existing.imageUrl }
+                    : p
+                );
+              }
             });
             const merged = Array.from(map.values()).filter(isAuthenticUserPhoto);
             merged.sort(sortMediaNewestFirst);
             if (isDone) {
               saveMultiplePersistentPhotos(merged.slice(0, 150)).catch(() => {});
+              try {
+                localStorage.setItem('zuzika_photos_archive_synced_v1', String(Date.now()));
+              } catch {}
             }
             return merged;
           });
         },
-        () => !active || photosSnapshotFromServer
+        () => !active
       ).catch(() => {});
-    }, 3500);
+    }, 1200);
 
+    // Paginated REST backfill for full privateVideos archive (live Watch only streams top 25)
+    const paginatedPrivateVideosTimer = window.setTimeout(() => {
+      if (!active || hasCachedPrivateVideos) return;
+      const accumulatedPvIds = new Set<string>();
+      fetchAllMediaPaginatedFromFirestore<Record<string, any>>(
+        'privateVideos',
+        25,
+        (pageDocs, isDone) => {
+          if (!active) return;
+          const pagePv = pageDocs
+            .map((d) => normalizePrivateVideoItem(d, d.id))
+            .filter((pv) => pv && pv.id && !deletedVideoIdsRef.current.has(pv.id));
+          pagePv.forEach((pv) => accumulatedPvIds.add(pv.id));
+          if (pagePv.length === 0 && !isDone) return;
+          setPrivateVideos((prev) => {
+            const map = new Map<string, PrivateVideoItem>();
+            prev.forEach((pv) => {
+              if (!deletedVideoIdsRef.current.has(pv.id)) {
+                if (!isDone || accumulatedPvIds.has(pv.id)) {
+                  map.set(pv.id, pv);
+                }
+              }
+            });
+            pagePv.forEach((pv) => {
+              const existing = map.get(pv.id);
+              map.set(
+                pv.id,
+                existing && !pv.thumbnailUrl && existing.thumbnailUrl
+                  ? { ...pv, thumbnailUrl: existing.thumbnailUrl }
+                  : pv
+              );
+            });
+            const merged = Array.from(map.values());
+            merged.sort(sortMediaNewestFirst);
+            if (isDone) {
+              saveMultiplePersistentPrivateVideos(merged).catch(() => {});
+              try {
+                localStorage.setItem('zuzika_pv_archive_synced_v1', String(Date.now()));
+              } catch {}
+            }
+            return merged;
+          });
+        },
+        () => !active
+      ).catch(() => {});
+    }, 1800);
+
+    let lastForceRefreshAt = 0;
     const forceLiveRefresh = (forceBackend = false) => {
       if (!active) return;
+      const now = Date.now();
+      if (now - lastForceRefreshAt < 4000) return;
+      lastForceRefreshAt = now;
+
       fetchBannerConfigFromFirestore()
         .then((rawBanner) => {
           if (!active || !rawBanner) return;
-          setBannerConfig((prev) => normalizeBannerConfig(rawBanner as Partial<AppBannerConfig>, prev));
+          markServerAlive();
+          setBannerConfig((prev) => normalizeBannerConfig(rawBanner as Partial<AppBannerConfig>, prev, true));
+        })
+        .catch(() => {});
+
+      fetchFeaturedAppLinkFromFirestore()
+        .then((rawFeatured) => {
+          if (!active || !rawFeatured) return;
+          markServerAlive();
+          setFeaturedAppLink((prev) =>
+            normalizeFeaturedAppLinkConfig(rawFeatured as Partial<FeaturedAppLinkConfig>, prev, true)
+          );
         })
         .catch(() => {});
 
@@ -770,6 +1001,26 @@ export default function App() {
 
       fetchTopMediaFastFromFirestore<Record<string, any>>('videos', 12)
         .then(mergeTopVideos)
+        .catch(() => {});
+
+      fetchTopMediaFastFromFirestore<Record<string, any>>('privateVideos', 10)
+        .then((docs) => {
+          if (!active || docs.length === 0) return;
+          const fastPv = docs
+            .map((d) => normalizePrivateVideoItem(d, d.id))
+            .filter((pv) => pv && pv.id && !deletedVideoIdsRef.current.has(pv.id));
+          if (fastPv.length === 0) return;
+          setPrivateVideos((prev) => {
+            const map = new Map<string, PrivateVideoItem>();
+            prev.forEach((pv) => {
+              if (!deletedVideoIdsRef.current.has(pv.id)) map.set(pv.id, pv);
+            });
+            fastPv.forEach((pv) => map.set(pv.id, pv));
+            const merged = Array.from(map.values());
+            merged.sort(sortMediaNewestFirst);
+            return merged;
+          });
+        })
         .catch(() => {});
 
       if (forceBackend) {
@@ -790,10 +1041,14 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         const awayMs = hiddenAtMs > 0 ? Date.now() - hiddenAtMs : 0;
         const staleMs = Date.now() - lastServerSyncAt;
-        if (awayMs > 25_000 && staleMs > 25_000) {
+        if (awayMs > 10_000 && staleMs > 10_000) {
           forceLiveRefresh(true);
         }
       }
+    };
+
+    const handleOnlineLiveRefresh = () => {
+      forceLiveRefresh(true);
     };
 
     const handleForceLiveSyncEvent = () => {
@@ -801,10 +1056,11 @@ export default function App() {
     };
 
     document.addEventListener('visibilitychange', handleVisibilityLiveRefresh);
+    window.addEventListener('online', handleOnlineLiveRefresh);
     window.addEventListener('suzika-force-live-sync', handleForceLiveSyncEvent);
 
-    // Lightweight immediate listeners (videos 50KB, bannerConfig, syncMeta)
-    const unsubVideos = onSnapshot(videosCol, async (snapshot) => {
+    // Lightweight immediate listeners (bounded videos, bannerConfig, syncMeta)
+    const unsubVideos = onSnapshot(query(videosCol, limit(50)), async (snapshot) => {
       if (!active) return;
       if (!snapshot.metadata.fromCache) {
         videosSnapshotFromServer = true;
@@ -868,14 +1124,33 @@ export default function App() {
     const bannerRef = doc(db, 'settings', 'bannerConfig');
     const unsubBanner = onSnapshot(bannerRef, (docSnap) => {
       if (!active) return;
-      if (!docSnap.metadata.fromCache) {
+      const fromServer = !docSnap.metadata.fromCache;
+      if (fromServer) {
         markServerAlive();
       }
       if (docSnap.exists()) {
         const raw = docSnap.data() as Partial<AppBannerConfig>;
-        setBannerConfig((prev) => normalizeBannerConfig(raw, prev));
+        setBannerConfig((prev) => normalizeBannerConfig(raw, prev, fromServer));
       }
     }, (err) => console.warn(err));
+
+    const unsubFeaturedLink = onSnapshot(
+      featuredAppLinkDoc,
+      (docSnap) => {
+        if (!active) return;
+        const fromServer = !docSnap.metadata.fromCache;
+        if (fromServer) {
+          markServerAlive();
+        }
+        if (docSnap.exists()) {
+          const raw = docSnap.data() as Partial<FeaturedAppLinkConfig>;
+          setFeaturedAppLink((prev) => normalizeFeaturedAppLinkConfig(raw, prev, fromServer));
+        }
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, 'settings/featuredAppLink');
+      }
+    );
 
     const syncMetaRef = doc(db, 'settings', 'syncMeta');
     const unsubSyncMeta = onSnapshot(syncMetaRef, (docSnap) => {
@@ -887,55 +1162,41 @@ export default function App() {
       );
     }, (err) => console.warn(err));
 
-    // Immediate photos listener (serves instant persistentLocalCache in ~15ms + live cloud updates)
-    const unsubPhotos = onSnapshot(photosCol, async (snapshot) => {
+    // Bounded live photos listener (newest 35 by slotNumber so Watch stream resolves in <1s instead of 35MB stall;
+    // older photos load smoothly via chunked REST pagination & persistent cache, deletions sync via settings/syncMeta)
+    const photosLiveQ = query(photosCol, orderBy('slotNumber', 'desc'), limit(35));
+    const unsubPhotos = onSnapshot(photosLiveQ, async (snapshot) => {
       if (!active) return;
       if (!snapshot.metadata.fromCache) {
         photosSnapshotFromServer = true;
         markServerAlive();
       }
 
-      const removedPhotoIds: string[] = [];
       snapshot.docChanges().forEach((change) => {
-        if (change.type === 'removed') {
-          removedPhotoIds.push(change.doc.id);
-          deletedPhotoIdsRef.current.add(change.doc.id);
-          deletePersistentPhoto(change.doc.id).catch(() => {});
-        } else if (change.type === 'added' || change.type === 'modified') {
+        if (change.type === 'added' || change.type === 'modified') {
           deletedPhotoIdsRef.current.delete(change.doc.id);
         }
       });
 
-      if (snapshot.empty) {
-        if (removedPhotoIds.length > 0 && !snapshot.metadata.fromCache) {
-          const delSet = new Set(removedPhotoIds);
-          setPhotos((prev) => prev.filter((p) => !delSet.has(p.id)));
-        }
-      } else {
+      if (!snapshot.empty) {
         const cloudPhotos = snapshot.docs
           .map((docSnap) => normalizePhotoItem(docSnap.data(), docSnap.id))
           .filter((p) => isAuthenticUserPhoto(p) && !deletedPhotoIdsRef.current.has(p.id));
 
         setPhotos((prev) => {
           const map = new Map<string, PhotoItem>();
-          cloudPhotos.forEach((p) => map.set(p.id, p));
-          if (snapshot.metadata.fromCache) {
-            prev.forEach((p) => {
-              if (!map.has(p.id) && !deletedPhotoIdsRef.current.has(p.id)) map.set(p.id, p);
-            });
-          } else {
-            const removedSet = new Set(removedPhotoIds);
-            prev.forEach((p) => {
-              if (
-                !map.has(p.id) &&
-                !removedSet.has(p.id) &&
-                !deletedPhotoIdsRef.current.has(p.id) &&
-                snapshot.metadata.hasPendingWrites
-              ) {
-                map.set(p.id, p);
-              }
-            });
-          }
+          prev.forEach((p) => {
+            if (!deletedPhotoIdsRef.current.has(p.id)) {
+              map.set(p.id, p);
+            }
+          });
+          cloudPhotos.forEach((p) => {
+            const existing = map.get(p.id);
+            map.set(
+              p.id,
+              existing && !p.imageUrl && existing.imageUrl ? { ...p, imageUrl: existing.imageUrl } : p
+            );
+          });
           const merged = Array.from(map.values()).filter(isAuthenticUserPhoto);
           merged.sort(sortMediaNewestFirst);
           return merged;
@@ -947,7 +1208,7 @@ export default function App() {
       setFirebaseConnected(false);
     });
 
-    // Secondary listeners (privateVideos, comments & inbox messages) run shortly after initial frame
+    // Secondary listeners (bounded newest privateVideos, comments & inbox messages) run shortly after initial Watch sync
     let unsubPrivateVideos: (() => void) | null = null;
     let unsubComments: (() => void) | null = null;
     let unsubMessages: (() => void) | null = null;
@@ -955,8 +1216,13 @@ export default function App() {
     const secondarySyncTimer = window.setTimeout(() => {
       if (!active) return;
 
-      unsubPrivateVideos = onSnapshot(
+      const privateVideosLiveQ = query(
         privateVideosCol,
+        orderBy('slotNumber', 'desc'),
+        limit(25)
+      );
+      unsubPrivateVideos = onSnapshot(
+        privateVideosLiveQ,
         (snapshot) => {
           if (!active) return;
           if (!snapshot.metadata.fromCache) {
@@ -980,21 +1246,27 @@ export default function App() {
             .map((docSnap) => normalizePrivateVideoItem(docSnap.data(), docSnap.id))
             .filter((pv) => pv && pv.id && !deletedVideoIdsRef.current.has(pv.id));
 
+          const removedSet = new Set(removedPvIds);
           setPrivateVideos((prev) => {
             const map = new Map<string, PrivateVideoItem>();
-            cloudPv.forEach((pv) => {
-              const existing = prev.find((x) => x.id === pv.id);
-              map.set(pv.id, existing && !pv.thumbnailUrl && existing.thumbnailUrl ? { ...pv, thumbnailUrl: existing.thumbnailUrl } : pv);
+            prev.forEach((pv) => {
+              if (!deletedVideoIdsRef.current.has(pv.id) && !removedSet.has(pv.id)) {
+                map.set(pv.id, pv);
+              }
             });
-            if (snapshot.metadata.fromCache) {
-              prev.forEach((pv) => {
-                if (!map.has(pv.id) && !deletedVideoIdsRef.current.has(pv.id)) map.set(pv.id, pv);
-              });
-            }
+            cloudPv.forEach((pv) => {
+              const existing = map.get(pv.id);
+              map.set(
+                pv.id,
+                existing && !pv.thumbnailUrl && existing.thumbnailUrl
+                  ? { ...pv, thumbnailUrl: existing.thumbnailUrl }
+                  : pv
+              );
+            });
             const merged = Array.from(map.values());
             merged.sort(sortMediaNewestFirst);
-            if (!snapshot.metadata.fromCache) {
-              saveMultiplePersistentPrivateVideos(merged).catch(() => {});
+            if (!snapshot.metadata.fromCache && cloudPv.length > 0) {
+              saveMultiplePersistentPrivateVideos(cloudPv).catch(() => {});
             }
             return merged;
           });
@@ -1003,7 +1275,7 @@ export default function App() {
       );
 
       const commentsCol = collection(db, 'comments');
-      unsubComments = onSnapshot(commentsCol, async (snapshot) => {
+      unsubComments = onSnapshot(query(commentsCol, limit(100)), async (snapshot) => {
         if (!active) return;
         if (snapshot.empty) {
           if (!snapshot.metadata.fromCache) {
@@ -1015,19 +1287,21 @@ export default function App() {
       }, (err) => console.warn(err));
 
       const messagesCol = collection(db, 'adminMessages');
-      unsubMessages = onSnapshot(messagesCol, (snapshot) => {
+      unsubMessages = onSnapshot(query(messagesCol, limit(100)), (snapshot) => {
         if (!active) return;
         if (!snapshot.empty || !snapshot.metadata.fromCache) {
           setAdminMessages(snapshot.docs.map((docSnap) => docSnap.data() as AdminMessage));
         }
       }, (err) => console.warn(err));
-    }, 220);
+    }, 450);
 
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', handleVisibilityLiveRefresh);
+      window.removeEventListener('online', handleOnlineLiveRefresh);
       window.removeEventListener('suzika-force-live-sync', handleForceLiveSyncEvent);
       window.clearTimeout(paginatedPhotosTimer);
+      window.clearTimeout(paginatedPrivateVideosTimer);
       window.clearTimeout(secondarySyncTimer);
       if (feedSyncTimer !== null) window.clearTimeout(feedSyncTimer);
       if (eventSource) {
@@ -1037,6 +1311,7 @@ export default function App() {
       }
       unsubVideos();
       unsubBanner();
+      unsubFeaturedLink();
       unsubSyncMeta();
       unsubPhotos();
       unsubPrivateVideos?.();
@@ -1083,11 +1358,134 @@ export default function App() {
       latest &&
       (latest.coinPrice !== selectedPrivateVideo.coinPrice ||
         latest.title !== selectedPrivateVideo.title ||
-        latest.videoUrl !== selectedPrivateVideo.videoUrl)
+        latest.videoUrl !== selectedPrivateVideo.videoUrl ||
+        latest.freePreviewSeconds !== selectedPrivateVideo.freePreviewSeconds ||
+        latest.updatedAtMs !== selectedPrivateVideo.updatedAtMs)
     ) {
       setSelectedPrivateVideo(latest);
     }
   }, [privateVideos, selectedPrivateVideo]);
+
+  // Real Smart Chat & Request participant ID
+  const myChatParticipantId = React.useMemo(() => {
+    if (isAdminLoggedIn) return 'admin-suzika';
+    if (userProfile.isLoggedIn && userProfile.phone) {
+      const digits = normalizePhoneDigits(userProfile.phone);
+      return `user-${digits || userProfile.phone}`;
+    }
+    try {
+      const existing = localStorage.getItem('suzika_guest_visitor_id_v1');
+      if (existing) return existing;
+      const created = `guest-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      localStorage.setItem('suzika_guest_visitor_id_v1', created);
+      return created;
+    } catch {
+      return 'guest-visitor';
+    }
+  }, [isAdminLoggedIn, userProfile.isLoggedIn, userProfile.phone]);
+
+  // Scoped real-time Smart Chat & online presence listeners:
+  // Guests/users only sync their own DM room + community (~2-15 KB instead of 3.2 MB global history).
+  useEffect(() => {
+    let active = true;
+    let unsubSmartChatMsgs: (() => void) | null = null;
+    let unsubSmartChatStatuses: (() => void) | null = null;
+    let unsubAdminStatus: (() => void) | null = null;
+
+    const timer = window.setTimeout(() => {
+      if (!active) return;
+
+      const smartChatMsgsQ = isAdminLoggedIn
+        ? query(
+            collection(db, 'smartChatMessages'),
+            orderBy('createdAtMs', 'desc'),
+            limit(50)
+          )
+        : query(
+            collection(db, 'smartChatMessages'),
+            where('roomId', 'in', [`dm-${myChatParticipantId}`, 'community']),
+            limit(120)
+          );
+
+      unsubSmartChatMsgs = onSnapshot(
+        smartChatMsgsQ,
+        (snapshot) => {
+          if (!active) return;
+          const list = snapshot.docs.map((d) => d.data() as SmartChatMessage);
+          list.sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+          setSmartChatMessages(list);
+          setAiReplyingRoomId((currentRoom) => {
+            if (!currentRoom) return null;
+            const latestAdmin = [...list]
+              .reverse()
+              .find((m) => m.roomId === currentRoom && m.senderRole === 'admin');
+            const latestUser = [...list]
+              .reverse()
+              .find((m) => m.roomId === currentRoom && m.senderRole === 'user');
+            if (
+              latestAdmin &&
+              (!latestUser || (latestAdmin.createdAtMs || 0) >= (latestUser.createdAtMs || 0))
+            ) {
+              setAiReplyError(null);
+              return null;
+            }
+            return currentRoom;
+          });
+        },
+        (err) => console.warn(err)
+      );
+
+      const smartStatusQ = query(
+        collection(db, 'smartChatStatus'),
+        orderBy('lastSeenAtMs', 'desc'),
+        limit(25)
+      );
+
+      unsubSmartChatStatuses = onSnapshot(
+        smartStatusQ,
+        (snapshot) => {
+          if (!active) return;
+          const recentList = snapshot.docs.map(
+            (d) => ({ ...d.data(), id: d.id } as SmartChatParticipantStatus)
+          );
+          setSmartChatStatuses((prev) => {
+            const adminDoc = prev.find((p) => p.id === 'admin-suzika');
+            const map = new Map<string, SmartChatParticipantStatus>();
+            recentList.forEach((s) => map.set(s.id, s));
+            if (adminDoc && !map.has('admin-suzika')) {
+              map.set('admin-suzika', adminDoc);
+            }
+            return Array.from(map.values());
+          });
+        },
+        (err) => console.warn(err)
+      );
+
+      unsubAdminStatus = onSnapshot(
+        doc(db, 'smartChatStatus', 'admin-suzika'),
+        (docSnap) => {
+          if (!active || !docSnap.exists()) return;
+          const adminStatus = {
+            ...docSnap.data(),
+            id: docSnap.id,
+          } as SmartChatParticipantStatus;
+          setSmartChatStatuses((prev) => [
+            adminStatus,
+            ...prev.filter((s) => s.id !== 'admin-suzika'),
+          ]);
+        },
+        (err) => console.warn(err)
+      );
+    }, 650);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+      unsubSmartChatMsgs?.();
+      unsubSmartChatStatuses?.();
+      unsubAdminStatus?.();
+    };
+  }, [isAdminLoggedIn, myChatParticipantId]);
 
   // Scoped Registered Users & Coin Recharge Listeners (Admin sees all; logged-in user sees only own doc/requests; guests fetch 0)
   useEffect(() => {
@@ -1099,10 +1497,19 @@ export default function App() {
         onSnapshot(collection(db, 'registeredUsers'), (snapshot) => {
           if (!active) return;
           if (!snapshot.empty || !snapshot.metadata.fromCache) {
-            const list = snapshot.docs.map((d) => d.data() as UserAccount);
+            const list = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as UserAccount));
             list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
             setRegisteredUsers(list);
           }
+        }, (err) => console.warn(err))
+      );
+
+      unsubs.push(
+        onSnapshot(collection(db, 'guestVisitors'), (snapshot) => {
+          if (!active) return;
+          const list = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as GuestVisitor));
+          list.sort((a, b) => (b.lastActiveAtMs || 0) - (a.lastActiveAtMs || 0));
+          setGuestVisitors(list);
         }, (err) => console.warn(err))
       );
 
@@ -1114,8 +1521,23 @@ export default function App() {
           setCoinRechargeRequests(cloudReqs);
         }, (err) => console.warn(err))
       );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'paymentNumberRequests'), limit(100)),
+          (snapshot) => {
+            if (!active) return;
+            const list = snapshot.docs.map((d) => d.data() as PaymentNumberRequest);
+            list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+            setPaymentNumberRequests(list);
+          },
+          (err) => {
+            handleFirestoreError(err, OperationType.LIST, 'paymentNumberRequests');
+          }
+        )
+      );
     } else if (userProfile.isLoggedIn && userProfile.phone) {
-      const digits = userProfile.phone.replace(/[^0-9]/g, '');
+      const digits = normalizePhoneDigits(userProfile.phone);
       const userId = `user-${digits || userProfile.phone}`;
       unsubs.push(
         onSnapshot(doc(db, 'registeredUsers', userId), (docSnap) => {
@@ -1140,6 +1562,40 @@ export default function App() {
           (err) => console.warn(err)
         )
       );
+
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'paymentNumberRequests'), where('requesterId', '==', userId), limit(50)),
+          (snapshot) => {
+            if (!active) return;
+            const ownNumReqs = snapshot.docs.map((d) => d.data() as PaymentNumberRequest);
+            ownNumReqs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+            setPaymentNumberRequests(ownNumReqs);
+          },
+          (err) => {
+            handleFirestoreError(err, OperationType.LIST, 'paymentNumberRequests');
+          }
+        )
+      );
+    } else if (myChatParticipantId) {
+      unsubs.push(
+        onSnapshot(
+          query(
+            collection(db, 'paymentNumberRequests'),
+            where('requesterId', '==', myChatParticipantId),
+            limit(30)
+          ),
+          (snapshot) => {
+            if (!active) return;
+            const guestNumReqs = snapshot.docs.map((d) => d.data() as PaymentNumberRequest);
+            guestNumReqs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+            setPaymentNumberRequests(guestNumReqs);
+          },
+          (err) => {
+            handleFirestoreError(err, OperationType.LIST, 'paymentNumberRequests');
+          }
+        )
+      );
     }
 
     return () => {
@@ -1150,7 +1606,50 @@ export default function App() {
         } catch {}
       });
     };
-  }, [isAdminLoggedIn, userProfile.isLoggedIn, userProfile.phone]);
+  }, [isAdminLoggedIn, userProfile.isLoggedIn, userProfile.phone, myChatParticipantId]);
+
+  // Real-time sync of per-device quota & 1-account-per-device binding from Firestore
+  useEffect(() => {
+    if (!deviceId) return;
+    const unsub = onSnapshot(
+      doc(db, 'deviceChatQuotas', deviceId),
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as DeviceChatQuotaDoc;
+        setCloudDeviceQuota(data);
+        if (typeof data.guestSmsUsed === 'number') {
+          setGuestSmsUsed((prev) => {
+            const next = Math.max(prev, data.guestSmsUsed || 0);
+            saveStoredGuestSmsUsed(next);
+            return next;
+          });
+        }
+        if (typeof data.accountFreeSmsUsed === 'number') {
+          setAccountFreeSmsUsed((prev) => {
+            const next = Math.max(prev, data.accountFreeSmsUsed || 0);
+            saveStoredAccountFreeSmsUsed(next, data.boundUserId);
+            return next;
+          });
+        }
+        if (data.boundUserId && data.boundPhone) {
+          saveStoredDeviceBoundAccount({
+            userId: data.boundUserId,
+            phone: data.boundPhone,
+            phoneDigits: data.boundPhoneDigits || normalizePhoneDigits(data.boundPhone),
+            name: data.boundName || '',
+          });
+        }
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.GET, `deviceChatQuotas/${deviceId}`);
+      }
+    );
+    return () => {
+      try {
+        unsub();
+      } catch {}
+    };
+  }, [deviceId]);
 
   // Immediate IndexedDB hydration for Photos, Videos & Private Videos (async, non-blocking ~10ms)
   useEffect(() => {
@@ -1289,6 +1788,12 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem('zuzika_featured_app_link_v1', JSON.stringify(featuredAppLink));
+    } catch {}
+  }, [featuredAppLink]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem('zuzika_banner_config_v1', JSON.stringify(bannerConfig));
     } catch (e) {
       console.warn('Storage quota', e);
@@ -1296,14 +1801,17 @@ export default function App() {
     syncAdMobConfig(bannerConfig);
     preloadShareLogoFile(bannerConfig.linkPreviewImageUrl).catch(() => {});
     if (typeof document !== 'undefined') {
-      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://suzika-call-pic.web.app';
+      const origin = typeof window !== 'undefined' ? window.location.origin : 'https://suzikacallpic-live.web.app';
+      const isImoPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/imo');
       const rawImg = (bannerConfig.linkPreviewImageUrl || '').trim();
       const ver = bannerConfig.linkPreviewUpdatedAt ? `?v=${bannerConfig.linkPreviewUpdatedAt}` : '';
-      const resolvedOgImage = rawImg
+      const resolvedOgImage = isImoPath
+        ? `${origin}/link-preview-imo.jpg`
+        : rawImg
         ? rawImg.startsWith('data:')
           ? `${origin}/api/og-preview.jpg${ver}`
           : rawImg
-        : `${origin}/link-preview-v4.jpg${ver}`;
+        : `${origin}/link-preview-v5.jpg${ver}`;
       const ogTitle = (bannerConfig.linkPreviewTitle || '').trim() || 'SUZIKA Call Pic – HD Photo Gallery & Video Reels';
       const ogDesc = (bannerConfig.linkPreviewDescription || '').trim() || 'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.';
 
@@ -1467,6 +1975,15 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [coinRechargeRequests]);
 
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      try {
+        localStorage.setItem('zuzika_payment_num_requests_v1', JSON.stringify(paymentNumberRequests.slice(0, 100)));
+      } catch {}
+    }, 900);
+    return () => window.clearTimeout(t);
+  }, [paymentNumberRequests]);
+
   // Live sync logged-in user's coin balance and unlocked private videos from registeredUsers (Cloud Firestore)
   useEffect(() => {
     if (!userProfile.isLoggedIn || !userProfile.phone) return;
@@ -1477,32 +1994,62 @@ export default function App() {
     if (!matched) return;
 
     const cloudCoins = typeof matched.coins === 'number' ? matched.coins : 0;
+    const cloudFreeSmsUsed = typeof matched.freeSmsUsed === 'number' ? matched.freeSmsUsed : 0;
     const cloudUnlocked = Array.isArray(matched.unlockedPrivateVideoIds) ? matched.unlockedPrivateVideoIds : [];
     const currentUnlocked = Array.isArray(userProfile.unlockedPrivateVideoIds) ? userProfile.unlockedPrivateVideoIds : [];
     const sameUnlocked =
       cloudUnlocked.length === currentUnlocked.length &&
       cloudUnlocked.every((id) => currentUnlocked.includes(id));
 
-    if (cloudCoins !== (userProfile.coins || 0) || !sameUnlocked) {
+    if (
+      cloudCoins !== (userProfile.coins || 0) ||
+      cloudFreeSmsUsed > (userProfile.freeSmsUsed || 0) ||
+      !sameUnlocked
+    ) {
+      const mergedFree = Math.max(userProfile.freeSmsUsed || 0, cloudFreeSmsUsed);
+      setAccountFreeSmsUsed((prev) => Math.max(prev, mergedFree));
+      saveStoredAccountFreeSmsUsed(mergedFree, matched.id);
       setUserProfile((prev) => ({
         ...prev,
         coins: cloudCoins,
+        freeSmsUsed: mergedFree,
         unlockedPrivateVideoIds: Array.from(new Set([...(prev.unlockedPrivateVideoIds || []), ...cloudUnlocked])),
       }));
     }
   }, [registeredUsers, userProfile.isLoggedIn, userProfile.phone]);
 
-  // User Login & Registration Handler (preserves existing Coins & Unlocked Private Videos)
-  const handleUserLogin = (name: string, phone: string, avatarUrl?: string) => {
+  // User Login & Registration Handler (Enforces 1 Account Per Device + preserves Coins, Free SMS & Unlocked Videos)
+  const handleUserLogin = (name: string, phone: string, avatarUrl?: string): UserLoginResult => {
     const cleanName = name.trim();
     const cleanPhone = phone.trim();
+    const digits = normalizePhoneDigits(cleanPhone);
     const avatarInitial = cleanName.charAt(0).toUpperCase() || 'U';
-    const userId = `user-${cleanPhone.replace(/[^0-9]/g, '') || Date.now()}`;
+    const userId = `user-${digits || Date.now()}`;
+
+    // Enforce 1-Account-Per-Device: reject creating/switching to a different account on the same device
+    const currentBound = resolveDeviceBoundAccount(deviceId, cloudDeviceQuota, registeredUsers);
+    if (
+      currentBound &&
+      currentBound.userId !== userId &&
+      (!digits || currentBound.phoneDigits !== digits)
+    ) {
+      return {
+        ok: false,
+        error: `এই ডিভাইসে ইতিমধ্যেই একটি অ্যাকাউন্ট খোলা আছে (${currentBound.phone})। এক ডিভাইসে একটির বেশি অ্যাকাউন্ট খোলা যাবে না!`,
+        boundAccount: currentBound,
+      };
+    }
 
     const existingAccount = registeredUsers.find(
-      (u) => u.id === userId || u.phone === cleanPhone
+      (u) => u.id === userId || u.phone === cleanPhone || (digits && normalizePhoneDigits(u.phone) === digits)
     );
     const preservedCoins = typeof existingAccount?.coins === 'number' ? existingAccount.coins : (userProfile.coins || 0);
+    const preservedFreeSmsUsed = Math.max(
+      typeof existingAccount?.freeSmsUsed === 'number' ? existingAccount.freeSmsUsed : 0,
+      getStoredAccountFreeSmsUsed(userId),
+      cloudDeviceQuota?.accountFreeSmsUsed || 0,
+      userProfile.isLoggedIn && userProfile.phone === cleanPhone ? (userProfile.freeSmsUsed || 0) : 0
+    );
     const preservedUnlocked = Array.isArray(existingAccount?.unlockedPrivateVideoIds)
       ? existingAccount.unlockedPrivateVideoIds
       : (userProfile.unlockedPrivateVideoIds || []);
@@ -1524,9 +2071,40 @@ export default function App() {
       likedPhotoIds: Array.isArray(userProfile.likedPhotoIds) ? userProfile.likedPhotoIds : [],
       likedVideoIds: Array.isArray(userProfile.likedVideoIds) ? userProfile.likedVideoIds : [],
       coins: preservedCoins,
+      freeSmsUsed: preservedFreeSmsUsed,
+      deviceId,
       unlockedPrivateVideoIds: preservedUnlocked,
     };
     setUserProfile(updatedProfile);
+    setAccountFreeSmsUsed(preservedFreeSmsUsed);
+    saveStoredAccountFreeSmsUsed(preservedFreeSmsUsed, userId);
+
+    const lockedGuestUsed = Math.max(guestSmsUsed, GUEST_FREE_SMS_LIMIT);
+    setGuestSmsUsed(lockedGuestUsed);
+    saveStoredGuestSmsUsed(lockedGuestUsed);
+
+    const boundPayload: StoredDeviceBoundAccount = {
+      userId,
+      phone: cleanPhone,
+      phoneDigits: digits,
+      name: cleanName,
+    };
+    saveStoredDeviceBoundAccount(boundPayload);
+
+    const quotaDoc: DeviceChatQuotaDoc = {
+      deviceId,
+      boundUserId: userId,
+      boundPhone: cleanPhone,
+      boundPhoneDigits: digits,
+      boundName: cleanName,
+      guestSmsUsed: lockedGuestUsed,
+      accountFreeSmsUsed: preservedFreeSmsUsed,
+      updatedAtMs: now,
+    };
+    setCloudDeviceQuota(quotaDoc);
+    setDoc(doc(db, 'deviceChatQuotas', deviceId), cleanFirestoreDoc(quotaDoc), { merge: true }).catch((err) => {
+      handleFirestoreError(err, OperationType.WRITE, `deviceChatQuotas/${deviceId}`);
+    });
 
     const userAcc: UserAccount = {
       id: userId,
@@ -1541,6 +2119,8 @@ export default function App() {
       likedPhotoIds: updatedProfile.likedPhotoIds,
       likedVideoIds: updatedProfile.likedVideoIds,
       coins: preservedCoins,
+      freeSmsUsed: preservedFreeSmsUsed,
+      deviceId,
       unlockedPrivateVideoIds: preservedUnlocked,
     };
 
@@ -1551,8 +2131,16 @@ export default function App() {
       return next;
     });
 
-    setDoc(doc(db, 'registeredUsers', userId), cleanFirestoreDoc(userAcc), { merge: true }).catch((err) => console.warn(err));
+    // Reliable dual write (Firestore SDK + REST fallback) so new accounts ALWAYS sync to Admin
+    saveDocToFirestoreReliable('registeredUsers', userId, cleanFirestoreDoc(userAcc)).catch((err) => console.warn(err));
+
+    // Remove anonymous guest entry if this browser just registered/logged in
     try {
+      const guestId = localStorage.getItem('suzika_guest_visitor_id_v1');
+      if (guestId) {
+        setGuestVisitors((prev) => prev.filter((g) => g.id !== guestId));
+        deleteDoc(doc(db, 'guestVisitors', guestId)).catch(() => {});
+      }
       localStorage.setItem(`zuzika_presence_${userId}`, String(now));
     } catch {}
 
@@ -1570,12 +2158,14 @@ export default function App() {
     if (currentTab === 'profile') {
       setCurrentTab('home');
     }
+
+    return { ok: true, boundAccount: boundPayload };
   };
 
-  // Live presence tracking: Active ONLY while actively using the app; marks Offline immediately on hide/close
+  // Live presence tracking for Logged-in Users: Active ONLY while actively using the app; marks Offline on hide/close
   useEffect(() => {
     if (!userProfile.isLoggedIn || !userProfile.phone) return;
-    const digits = userProfile.phone.replace(/[^0-9]/g, '');
+    const digits = normalizePhoneDigits(userProfile.phone);
     const userId = `user-${digits || userProfile.phone}`;
     const restUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/registeredUsers/${encodeURIComponent(userId)}?updateMask.fieldPaths=isActive&updateMask.fieldPaths=lastActiveAtMs`;
 
@@ -1585,7 +2175,7 @@ export default function App() {
     const markOnline = (force = false) => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
-      if (!force && markedActive === true && now - lastPingAt < 55_000) return;
+      if (!force && markedActive === true && now - lastPingAt < 30_000) return;
       markedActive = true;
       lastPingAt = now;
 
@@ -1655,6 +2245,7 @@ export default function App() {
 
     const handlePageShow = () => markOnline(true);
     const handleFocus = () => markOnline(false);
+    const handleActivity = () => markOnline(false);
 
     markOnline(true);
 
@@ -1662,11 +2253,12 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         markOnline(false);
       }
-    }, 60_000);
+    }, 35_000);
 
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('focus', handleFocus);
+    window.addEventListener('pointerdown', handleActivity, { passive: true });
     window.addEventListener('pagehide', markOffline);
     window.addEventListener('beforeunload', markOffline);
 
@@ -1675,6 +2267,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('pointerdown', handleActivity);
       window.removeEventListener('pagehide', markOffline);
       window.removeEventListener('beforeunload', markOffline);
       if (markedActive === true) {
@@ -1683,9 +2276,882 @@ export default function App() {
     };
   }, [userProfile.isLoggedIn, userProfile.phone]);
 
+  // Live presence tracking for Guest / Anonymous Visitors (users without an account)
+  useEffect(() => {
+    if (userProfile.isLoggedIn || isAdminLoggedIn || currentTab === 'admin') return;
+
+    let guestId = '';
+    let firstSeenAtMs = Date.now();
+    let visitCount = 1;
+    try {
+      const existingId = localStorage.getItem('suzika_guest_visitor_id_v1');
+      if (existingId) {
+        guestId = existingId;
+      } else {
+        guestId = `guest-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        localStorage.setItem('suzika_guest_visitor_id_v1', guestId);
+      }
+      const savedFirst = Number(localStorage.getItem('suzika_guest_first_seen_v1') || '0');
+      if (savedFirst > 0) {
+        firstSeenAtMs = savedFirst;
+      } else {
+        localStorage.setItem('suzika_guest_first_seen_v1', String(firstSeenAtMs));
+      }
+      const prevVisits = Number(localStorage.getItem('suzika_guest_visits_v1') || '0');
+      if (sessionStorage.getItem('suzika_guest_session_counted') !== '1') {
+        visitCount = prevVisits + 1;
+        localStorage.setItem('suzika_guest_visits_v1', String(visitCount));
+        sessionStorage.setItem('suzika_guest_session_counted', '1');
+      } else {
+        visitCount = Math.max(1, prevVisits);
+      }
+    } catch {
+      guestId = `guest-${Date.now()}`;
+    }
+
+    const { device, platform } = detectVisitorDevice();
+    const restUrl = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/guestVisitors/${encodeURIComponent(guestId)}?updateMask.fieldPaths=isActive&updateMask.fieldPaths=lastActiveAtMs`;
+
+    let markedActive: boolean | null = null;
+    let lastPingAt = 0;
+
+    const markGuestOnline = (force = false) => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (!force && markedActive === true && now - lastPingAt < 30_000) return;
+      markedActive = true;
+      lastPingAt = now;
+
+      const docPayload: GuestVisitor = {
+        id: guestId,
+        device,
+        platform,
+        currentTab,
+        isActive: true,
+        firstSeenAtMs,
+        lastActiveAtMs: now,
+        visitCount,
+      };
+      setDoc(doc(db, 'guestVisitors', guestId), cleanFirestoreDoc(docPayload), { merge: true }).catch(() => {});
+    };
+
+    const markGuestOffline = () => {
+      const now = Date.now();
+      if (markedActive === false && now - lastPingAt < 2000) return;
+      markedActive = false;
+      lastPingAt = now;
+
+      setDoc(
+        doc(db, 'guestVisitors', guestId),
+        { isActive: false, lastActiveAtMs: now },
+        { merge: true }
+      ).catch(() => {});
+
+      if (typeof fetch === 'function') {
+        fetch(restUrl, {
+          method: 'PATCH',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fields: {
+              isActive: { booleanValue: false },
+              lastActiveAtMs: { integerValue: String(now) },
+            },
+          }),
+        }).catch(() => {});
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') markGuestOnline(true);
+      else markGuestOffline();
+    };
+    const handleFocus = () => markGuestOnline(false);
+    const handleActivity = () => markGuestOnline(false);
+
+    markGuestOnline(true);
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') markGuestOnline(false);
+    }, 35_000);
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pageshow', handleFocus);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('pointerdown', handleActivity, { passive: true });
+    window.addEventListener('pagehide', markGuestOffline);
+    window.addEventListener('beforeunload', markGuestOffline);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pageshow', handleFocus);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('pointerdown', handleActivity);
+      window.removeEventListener('pagehide', markGuestOffline);
+      window.removeEventListener('beforeunload', markGuestOffline);
+      if (markedActive === true) {
+        markGuestOffline();
+      }
+    };
+  }, [userProfile.isLoggedIn, isAdminLoggedIn, currentTab]);
+
+  const suzikaOfficialName = (bannerConfig.suzikaOfficialName || '').trim() || 'SUZIKA Official';
+  const suzikaOfficialAvatarUrl =
+    (bannerConfig.suzikaOfficialAvatarUrl || '').trim() ||
+    (bannerConfig.linkPreviewImageUrl || '').trim() ||
+    (photos[0]?.imageUrl || '').trim() ||
+    '/pwa-192x192.png';
+
+  useEffect(() => {
+    const shouldTrackStatus = isAdminLoggedIn || userProfile.isLoggedIn || isSmartChatOpen;
+    if (!shouldTrackStatus) return;
+
+    const myName = isAdminLoggedIn
+      ? suzikaOfficialName
+      : userProfile.isLoggedIn && userProfile.name?.trim()
+      ? userProfile.name.trim()
+      : 'Guest Visitor';
+    const myRole: 'admin' | 'user' = isAdminLoggedIn ? 'admin' : 'user';
+
+    const syncChatOnline = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      setDoc(
+        doc(db, 'smartChatStatus', myChatParticipantId),
+        cleanFirestoreDoc({
+          id: myChatParticipantId,
+          name: myName,
+          avatarUrl: isAdminLoggedIn ? suzikaOfficialAvatarUrl : userProfile.avatarUrl || '',
+          avatarText: isAdminLoggedIn
+            ? suzikaOfficialName.charAt(0).toUpperCase() || 'S'
+            : userProfile.avatarText || myName.charAt(0).toUpperCase() || 'U',
+          role: myRole,
+          isOnline: true,
+          lastSeenAtMs: now,
+        }),
+        { merge: true }
+      ).catch(() => {});
+    };
+
+    const syncChatOffline = () => {
+      const now = Date.now();
+      setDoc(
+        doc(db, 'smartChatStatus', myChatParticipantId),
+        {
+          isOnline: false,
+          lastSeenAtMs: now,
+          typingInRoom: '',
+          typingUpdatedAtMs: 0,
+        },
+        { merge: true }
+      ).catch(() => {});
+    };
+
+    syncChatOnline();
+    const timer = window.setInterval(syncChatOnline, 45_000);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') syncChatOnline();
+      else syncChatOffline();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', syncChatOffline);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', syncChatOffline);
+      syncChatOffline();
+    };
+  }, [
+    myChatParticipantId,
+    isAdminLoggedIn,
+    suzikaOfficialName,
+    suzikaOfficialAvatarUrl,
+    userProfile.isLoggedIn,
+    userProfile.name,
+    userProfile.avatarUrl,
+    userProfile.avatarText,
+    isSmartChatOpen,
+  ]);
+
+  const smartChatUnreadCount = React.useMemo(() => {
+    if (isAdminLoggedIn) {
+      return smartChatMessages.filter(
+        (m) => m.senderRole !== 'admin' && m.readByAdmin !== true
+      ).length;
+    }
+    const dmRoomId = `dm-${myChatParticipantId}`;
+    return smartChatMessages.filter(
+      (m) =>
+        m.roomId === dmRoomId &&
+        m.senderRole === 'admin' &&
+        m.readByUser !== true
+    ).length;
+  }, [isAdminLoggedIn, smartChatMessages, myChatParticipantId]);
+
+  const chatQuotaStatus = React.useMemo<ChatQuotaStatus>(() => {
+    if (isAdminLoggedIn) {
+      return { tier: 'admin' };
+    }
+
+    if (!userProfile.isLoggedIn || !userProfile.phone) {
+      const effectiveGuestUsed = Math.max(
+        guestSmsUsed,
+        cloudDeviceQuota?.guestSmsUsed || 0,
+        deviceBoundAccount ? GUEST_FREE_SMS_LIMIT : 0
+      );
+      if (effectiveGuestUsed >= GUEST_FREE_SMS_LIMIT) {
+        return {
+          tier: 'guest_limit_reached',
+          used: GUEST_FREE_SMS_LIMIT,
+          limit: GUEST_FREE_SMS_LIMIT,
+          remaining: 0,
+          hasBoundAccount: Boolean(deviceBoundAccount),
+          boundPhone: deviceBoundAccount?.phone,
+        };
+      }
+      return {
+        tier: 'guest_free',
+        used: effectiveGuestUsed,
+        limit: GUEST_FREE_SMS_LIMIT,
+        remaining: Math.max(0, GUEST_FREE_SMS_LIMIT - effectiveGuestUsed),
+      };
+    }
+
+    const digits = normalizePhoneDigits(userProfile.phone);
+    const userId = `user-${digits || userProfile.phone}`;
+    const matchedUser = registeredUsers.find(
+      (u) => u.id === userId || u.phone === userProfile.phone
+    );
+    const effectiveFreeUsed = Math.max(
+      userProfile.freeSmsUsed || 0,
+      matchedUser?.freeSmsUsed || 0,
+      accountFreeSmsUsed,
+      cloudDeviceQuota?.accountFreeSmsUsed || 0
+    );
+    const currentCoins = Math.max(0, Number(userProfile.coins ?? matchedUser?.coins ?? 0) || 0);
+
+    if (effectiveFreeUsed < ACCOUNT_FREE_SMS_LIMIT) {
+      return {
+        tier: 'account_free',
+        used: effectiveFreeUsed,
+        limit: ACCOUNT_FREE_SMS_LIMIT,
+        remaining: Math.max(0, ACCOUNT_FREE_SMS_LIMIT - effectiveFreeUsed),
+        coins: currentCoins,
+        costPerSms: COIN_COST_PER_SMS,
+      };
+    }
+
+    if (currentCoins < COIN_COST_PER_SMS) {
+      return {
+        tier: 'account_no_coins',
+        used: effectiveFreeUsed,
+        limit: ACCOUNT_FREE_SMS_LIMIT,
+        coins: currentCoins,
+        costPerSms: COIN_COST_PER_SMS,
+      };
+    }
+
+    return {
+      tier: 'account_paid',
+      used: effectiveFreeUsed,
+      limit: ACCOUNT_FREE_SMS_LIMIT,
+      coins: currentCoins,
+      costPerSms: COIN_COST_PER_SMS,
+    };
+  }, [
+    isAdminLoggedIn,
+    userProfile.isLoggedIn,
+    userProfile.phone,
+    userProfile.coins,
+    userProfile.freeSmsUsed,
+    guestSmsUsed,
+    accountFreeSmsUsed,
+    cloudDeviceQuota,
+    deviceBoundAccount,
+    registeredUsers,
+  ]);
+
+  const chatBillingRef = React.useRef({
+    guestSmsUsed,
+    accountFreeSmsUsed,
+    cloudDeviceQuota,
+    deviceBoundAccount,
+    userProfile,
+    registeredUsers,
+  });
+  chatBillingRef.current = {
+    guestSmsUsed,
+    accountFreeSmsUsed,
+    cloudDeviceQuota,
+    deviceBoundAccount,
+    userProfile,
+    registeredUsers,
+  };
+
+  const handleSendSmartChatMessage = React.useCallback(
+    async ({
+      roomId,
+      text,
+      imageUrl,
+    }: {
+      roomId: string;
+      text: string;
+      imageUrl?: string;
+    }): Promise<boolean> => {
+      const now = Date.now();
+      const dedupSig = `${roomId}::${text.trim()}::${imageUrl ? imageUrl.slice(0, 48) : ''}`;
+      if (
+        recentChatSendSigRef.current.sig === dedupSig &&
+        now - recentChatSendSigRef.current.ts < 1500
+      ) {
+        return true;
+      }
+
+      // Enforce 5-guest SMS -> Account Required (20 free SMS) -> 1 Coin/SMS billing
+      const billing = chatBillingRef.current;
+      let pendingQuotaRollback: (() => void) | null = null;
+      if (!isAdminLoggedIn) {
+        if (!billing.userProfile.isLoggedIn || !billing.userProfile.phone) {
+          const effectiveGuestUsed = Math.max(
+            billing.guestSmsUsed,
+            billing.cloudDeviceQuota?.guestSmsUsed || 0,
+            billing.deviceBoundAccount ? GUEST_FREE_SMS_LIMIT : 0
+          );
+          if (effectiveGuestUsed >= GUEST_FREE_SMS_LIMIT) {
+            setLoginPromptReason(
+              billing.deviceBoundAccount
+                ? `এই ডিভাইসে অ্যাকাউন্ট খোলা আছে (${billing.deviceBoundAccount.phone})। চ্যাট করতে আপনার অ্যাকাউন্টে লগইন করুন।`
+                : '৫টি ফ্রি গেস্ট SMS শেষ হয়েছে! আরও ২০টি ফ্রি SMS পেতে এখনই আপনার অ্যাকাউন্ট খুলুন।'
+            );
+            setIsGlobalLoginModalOpen(true);
+            return false;
+          }
+          const nextGuestUsed = effectiveGuestUsed + 1;
+          chatBillingRef.current.guestSmsUsed = nextGuestUsed;
+          setGuestSmsUsed(nextGuestUsed);
+          saveStoredGuestSmsUsed(nextGuestUsed);
+          setDoc(
+            doc(db, 'deviceChatQuotas', deviceId),
+            cleanFirestoreDoc({
+              deviceId,
+              guestSmsUsed: nextGuestUsed,
+              accountFreeSmsUsed: Math.max(
+                billing.accountFreeSmsUsed,
+                billing.cloudDeviceQuota?.accountFreeSmsUsed || 0
+              ),
+              ...(billing.deviceBoundAccount
+                ? {
+                    boundUserId: billing.deviceBoundAccount.userId,
+                    boundPhone: billing.deviceBoundAccount.phone,
+                    boundPhoneDigits: billing.deviceBoundAccount.phoneDigits,
+                    boundName: billing.deviceBoundAccount.name,
+                  }
+                : {}),
+              updatedAtMs: now,
+            }),
+            { merge: true }
+          ).catch(() => {});
+          pendingQuotaRollback = () => {
+            chatBillingRef.current.guestSmsUsed = effectiveGuestUsed;
+            setGuestSmsUsed(effectiveGuestUsed);
+            saveStoredGuestSmsUsed(effectiveGuestUsed);
+          };
+        } else {
+          const digits = normalizePhoneDigits(billing.userProfile.phone);
+          const userId = `user-${digits || billing.userProfile.phone}`;
+          const matchedUser = billing.registeredUsers.find(
+            (u) => u.id === userId || u.phone === billing.userProfile.phone
+          );
+          const effectiveFreeUsed = Math.max(
+            billing.userProfile.freeSmsUsed || 0,
+            matchedUser?.freeSmsUsed || 0,
+            billing.accountFreeSmsUsed,
+            billing.cloudDeviceQuota?.accountFreeSmsUsed || 0
+          );
+          const currentCoins = Math.max(
+            0,
+            Number(billing.userProfile.coins ?? matchedUser?.coins ?? 0) || 0
+          );
+
+          if (effectiveFreeUsed < ACCOUNT_FREE_SMS_LIMIT) {
+            const nextFreeUsed = effectiveFreeUsed + 1;
+            chatBillingRef.current.accountFreeSmsUsed = nextFreeUsed;
+            chatBillingRef.current.userProfile = {
+              ...billing.userProfile,
+              freeSmsUsed: nextFreeUsed,
+            };
+            setAccountFreeSmsUsed(nextFreeUsed);
+            saveStoredAccountFreeSmsUsed(nextFreeUsed, userId);
+            setUserProfile((p) => ({ ...p, freeSmsUsed: nextFreeUsed }));
+            setRegisteredUsers((prev) =>
+              prev.map((u) =>
+                u.id === userId || u.phone === billing.userProfile.phone
+                  ? { ...u, freeSmsUsed: nextFreeUsed }
+                  : u
+              )
+            );
+            setDoc(
+              doc(db, 'registeredUsers', userId),
+              cleanFirestoreDoc({ freeSmsUsed: nextFreeUsed, deviceId, lastActiveAtMs: now }),
+              { merge: true }
+            ).catch(() => {});
+            setDoc(
+              doc(db, 'deviceChatQuotas', deviceId),
+              cleanFirestoreDoc({
+                deviceId,
+                boundUserId: userId,
+                boundPhone: billing.userProfile.phone,
+                boundPhoneDigits: digits,
+                boundName: billing.userProfile.name || '',
+                guestSmsUsed: Math.max(billing.guestSmsUsed, GUEST_FREE_SMS_LIMIT),
+                accountFreeSmsUsed: nextFreeUsed,
+                updatedAtMs: now,
+              }),
+              { merge: true }
+            ).catch(() => {});
+            pendingQuotaRollback = () => {
+              chatBillingRef.current.accountFreeSmsUsed = effectiveFreeUsed;
+              setAccountFreeSmsUsed(effectiveFreeUsed);
+              saveStoredAccountFreeSmsUsed(effectiveFreeUsed, userId);
+              setUserProfile((p) => ({ ...p, freeSmsUsed: effectiveFreeUsed }));
+            };
+          } else if (currentCoins < COIN_COST_PER_SMS) {
+            setIsCoinRechargeOpen(true);
+            return false;
+          } else {
+            const nextCoins = Math.max(0, currentCoins - COIN_COST_PER_SMS);
+            chatBillingRef.current.userProfile = {
+              ...billing.userProfile,
+              coins: nextCoins,
+              freeSmsUsed: effectiveFreeUsed,
+            };
+            setUserProfile((p) => ({
+              ...p,
+              coins: nextCoins,
+              freeSmsUsed: effectiveFreeUsed,
+            }));
+            setRegisteredUsers((prev) =>
+              prev.map((u) =>
+                u.id === userId || u.phone === billing.userProfile.phone
+                  ? { ...u, coins: nextCoins, freeSmsUsed: effectiveFreeUsed }
+                  : u
+              )
+            );
+            setDoc(
+              doc(db, 'registeredUsers', userId),
+              cleanFirestoreDoc({ coins: nextCoins, freeSmsUsed: effectiveFreeUsed, lastActiveAtMs: now }),
+              { merge: true }
+            ).catch(() => {});
+            pendingQuotaRollback = () => {
+              setUserProfile((p) => ({ ...p, coins: currentCoins }));
+              setRegisteredUsers((prev) =>
+                prev.map((u) =>
+                  u.id === userId || u.phone === billing.userProfile.phone
+                    ? { ...u, coins: currentCoins }
+                    : u
+                )
+              );
+              setDoc(
+                doc(db, 'registeredUsers', userId),
+                cleanFirestoreDoc({ coins: currentCoins }),
+                { merge: true }
+              ).catch(() => {});
+            };
+          }
+        }
+      }
+
+      recentChatSendSigRef.current = { sig: dedupSig, ts: now };
+
+      const msgId = `schat-${now}-${Math.random().toString(36).slice(2, 7)}`;
+      const senderRole: 'admin' | 'user' = isAdminLoggedIn ? 'admin' : 'user';
+      const senderName = isAdminLoggedIn
+        ? suzikaOfficialName
+        : userProfile.name?.trim() || 'Guest';
+
+      const isStaticFirebaseHost =
+        typeof window !== 'undefined' &&
+        (window.location.hostname.endsWith('.web.app') ||
+          window.location.hostname.endsWith('.firebaseapp.com'));
+
+      const resolveDirectAiBackendOrigin = (): string | null => {
+        if (!isStaticFirebaseHost) return '';
+        const candidates = [
+          String((import.meta as any).env?.VITE_BACKEND_API_URL || '').trim(),
+          String(bannerConfig.backendApiOrigin || '').trim(),
+          String(bannerConfig.customShareUrl || '').trim(),
+        ];
+        for (const raw of candidates) {
+          if (!raw) continue;
+          try {
+            const u = new URL(raw);
+            if (u.protocol !== 'https:' && u.protocol !== 'http:') continue;
+            const h = u.hostname.toLowerCase();
+            if (
+              h.endsWith('.web.app') ||
+              h.endsWith('.firebaseapp.com') ||
+              h.startsWith('ais-pre-') ||
+              h.startsWith('ais-dev-')
+            ) {
+              continue;
+            }
+            return u.origin;
+          } catch {}
+        }
+        return null;
+      };
+
+      const directBackendOrigin = resolveDirectAiBackendOrigin();
+      const shouldExpectAiReply =
+        !isAdminLoggedIn &&
+        roomId.startsWith('dm-') &&
+        bannerConfig.suzikaAiAutoReplyEnabled !== false;
+
+      const newMsg: SmartChatMessage = {
+        id: msgId,
+        roomId,
+        senderId: myChatParticipantId,
+        senderName,
+        senderAvatarUrl: isAdminLoggedIn ? suzikaOfficialAvatarUrl : userProfile.avatarUrl || '',
+        senderAvatarText: isAdminLoggedIn
+          ? suzikaOfficialName.charAt(0).toUpperCase() || 'S'
+          : userProfile.avatarText || senderName.charAt(0).toUpperCase() || 'U',
+        senderRole,
+        text,
+        ...(imageUrl ? { imageUrl } : {}),
+        createdAtMs: now,
+        readByAdmin: senderRole === 'admin',
+        readByUser: senderRole === 'user',
+        ...(shouldExpectAiReply && directBackendOrigin === null ? { needsServerAiReply: true } : {}),
+      };
+
+      const priorHistory = smartChatMessagesRef.current
+        .filter((m) => m.roomId === roomId && m.id !== msgId && Boolean((m.text || '').trim()))
+        .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0))
+        .slice(-14)
+        .map((m) => ({
+          role: m.senderRole === 'admin' ? ('model' as const) : ('user' as const),
+          text: m.text,
+        }));
+
+      setSmartChatMessages((prev) => (prev.some((m) => m.id === msgId) ? prev : [...prev, newMsg]));
+
+      // Immediately show "Typing..." after a short natural read pause once user sends SMS
+      let immediateTypingTimer: number | null = null;
+      if (shouldExpectAiReply) {
+        immediateTypingTimer = window.setTimeout(() => {
+          setAiReplyingRoomId(roomId);
+          setAiReplyError(null);
+        }, 280);
+      }
+
+      const res = await saveDocToFirestoreReliable(
+        'smartChatMessages',
+        msgId,
+        cleanFirestoreDoc(newMsg)
+      );
+      if (!res.ok) {
+        if (immediateTypingTimer !== null) window.clearTimeout(immediateTypingTimer);
+        if (shouldExpectAiReply && !inFlightAiByRoomRef.current.has(roomId)) {
+          setAiReplyingRoomId((prev) => (prev === roomId ? null : prev));
+        }
+        if (pendingQuotaRollback) {
+          pendingQuotaRollback();
+        }
+      }
+
+      // Server-side Gemini AI auto-reply for SUZIKA Official direct chat (deduplicated per msgId)
+      if (res.ok && shouldExpectAiReply && !inFlightAiMsgIdsRef.current.has(msgId)) {
+        if (immediateTypingTimer !== null) window.clearTimeout(immediateTypingTimer);
+        inFlightAiMsgIdsRef.current.add(msgId);
+        let roomSet = inFlightAiByRoomRef.current.get(roomId);
+        if (!roomSet) {
+          roomSet = new Set<string>();
+          inFlightAiByRoomRef.current.set(roomId, roomSet);
+        }
+        roomSet.add(msgId);
+
+        const prevRoomTask = aiRoomQueueRef.current.get(roomId) || Promise.resolve();
+        const runAiTask = async () => {
+          setAiReplyingRoomId(roomId);
+          setAiReplyError(null);
+
+          const hasReplyArrived = (): boolean =>
+            smartChatMessagesRef.current.some(
+              (m) =>
+                m.roomId === roomId &&
+                m.senderRole === 'admin' &&
+                (m.id === `schat-ai-for-${msgId}` ||
+                  m.replyToMsgId === msgId ||
+                  (!String(m.id || '').startsWith('schat-ai-for-') && (m.createdAtMs || 0) >= now))
+            );
+
+          const waitForFirestoreRelayReply = async (timeoutMs = 18000): Promise<boolean> => {
+            const deadline = Date.now() + timeoutMs;
+            while (Date.now() < deadline) {
+              if (hasReplyArrived()) return true;
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            return hasReplyArrived();
+          };
+
+          const controller = new AbortController();
+          const fetchTimer = window.setTimeout(() => controller.abort(), 32000);
+          try {
+            let directJsonReply: string | null = null;
+            let directErrorMessage: string | null = null;
+            let directFailed = false;
+
+            if (directBackendOrigin !== null) {
+              const endpointUrl = `${directBackendOrigin}/api/smart-chat/ai-reply`;
+              try {
+                const aiResponse = await fetch(endpointUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  signal: controller.signal,
+                  body: JSON.stringify({
+                    msgId,
+                    message: text,
+                    userName: senderName,
+                    imageDataUrl: imageUrl || '',
+                    officialName: suzikaOfficialName,
+                    personaPrompt: bannerConfig.suzikaAiPersonaPrompt || '',
+                    history: priorHistory,
+                    appContext: {
+                      defaultPrivateVideoCoins: Number(bannerConfig.defaultPrivateVideoCoins) || 50,
+                      coinPackagesText: COIN_PACKAGES.map((p) => `${p.coins} কয়েন = ${p.priceBdt} টাকা`).join(', '),
+                      photosCount: photos.length,
+                      videosCount: videos.length,
+                      privateVideosCount: privateVideos.length,
+                    },
+                  }),
+                });
+
+                const contentType = (aiResponse.headers.get('content-type') || '').toLowerCase();
+                const rawText = await aiResponse.text().catch(() => '');
+                let aiPayload: any = {};
+                if (contentType.includes('application/json') || rawText.trim().startsWith('{')) {
+                  try {
+                    aiPayload = rawText ? JSON.parse(rawText) : {};
+                  } catch {
+                    aiPayload = {};
+                  }
+                }
+
+                if (aiResponse.ok && typeof aiPayload?.reply === 'string' && aiPayload.reply.trim()) {
+                  directJsonReply = aiPayload.reply.trim();
+                } else {
+                  directFailed = true;
+                  if (aiPayload?.error) {
+                    directErrorMessage = String(aiPayload.error);
+                  }
+                }
+              } catch (fetchErr: any) {
+                if (fetchErr?.name === 'AbortError') throw fetchErr;
+                directFailed = true;
+              }
+            }
+
+            if (directJsonReply) {
+              const targetDelayMs = computeHumanReplyDelayMs(text, directJsonReply);
+              const elapsedMs = Date.now() - now;
+              // Always ensure "Typing..." stays visible for at least 1200ms before the reply lands
+              const remainingWaitMs = Math.max(1200, targetDelayMs - elapsedMs);
+              if (remainingWaitMs > 0) {
+                await new Promise((r) => setTimeout(r, remainingWaitMs));
+              }
+
+              // If a human admin or relay already answered this exact message during the delay, skip duplicate reply
+              if (hasReplyArrived()) {
+                setAiReplyError(null);
+                return;
+              }
+
+              const aiNow = Math.max(Date.now(), now + 1);
+              const aiMsgId = `schat-ai-for-${msgId}`;
+              const aiMsg: SmartChatMessage = {
+                id: aiMsgId,
+                roomId,
+                senderId: 'admin-suzika',
+                senderName: suzikaOfficialName,
+                senderAvatarUrl: suzikaOfficialAvatarUrl,
+                senderAvatarText: suzikaOfficialName.charAt(0).toUpperCase() || 'S',
+                senderRole: 'admin',
+                text: directJsonReply,
+                replyToMsgId: msgId,
+                createdAtMs: aiNow,
+                readByAdmin: true,
+                readByUser: isSmartChatOpenRef.current,
+              };
+
+              setAiReplyError(null);
+              setSmartChatMessages((prev) =>
+                prev.some((m) => m.id === aiMsgId) ? prev : [...prev, aiMsg]
+              );
+              await saveDocToFirestoreReliable(
+                'smartChatMessages',
+                aiMsgId,
+                cleanFirestoreDoc(aiMsg)
+              );
+              return;
+            }
+
+            // If direct backend endpoint already answered with a real error, surface it right away instead of hanging on "Typing..."
+            if (directFailed && directErrorMessage) {
+              if (!hasReplyArrived()) {
+                setAiReplyError(directErrorMessage);
+              }
+              return;
+            }
+
+            // Wait for Firestore AI Relay reply when direct backend wasn't used (e.g. static hosting)
+            const gotRelayReply = await waitForFirestoreRelayReply(isStaticFirebaseHost ? 20000 : 6000);
+            if (!gotRelayReply && !hasReplyArrived()) {
+              setAiReplyError(
+                directErrorMessage ||
+                  'সার্ভার এই মুহূর্তে কিছুটা ব্যস্ত আছে, অনুগ্রহ করে কয়েক সেকেন্ড পর আবার চেষ্টা করুন।'
+              );
+            }
+          } catch (err: any) {
+            const gotRelayReply = await waitForFirestoreRelayReply(5000);
+            if (!gotRelayReply && !hasReplyArrived()) {
+              setAiReplyError(
+                err?.name === 'AbortError' || !err?.message
+                  ? 'সার্ভার এই মুহূর্তে কিছুটা ব্যস্ত আছে, অনুগ্রহ করে আবার চেষ্টা করুন।'
+                  : String(err.message)
+              );
+            }
+          } finally {
+            window.clearTimeout(fetchTimer);
+            inFlightAiMsgIdsRef.current.delete(msgId);
+            const activeRoomSet = inFlightAiByRoomRef.current.get(roomId);
+            if (activeRoomSet) {
+              activeRoomSet.delete(msgId);
+              if (activeRoomSet.size === 0) {
+                inFlightAiByRoomRef.current.delete(roomId);
+              }
+            }
+            if (!inFlightAiByRoomRef.current.has(roomId)) {
+              setAiReplyingRoomId((prev) => (prev === roomId ? null : prev));
+            }
+          }
+        };
+
+        const queuedTask = prevRoomTask
+          .catch(() => {})
+          .then(runAiTask)
+          .finally(() => {
+            if (aiRoomQueueRef.current.get(roomId) === queuedTask) {
+              aiRoomQueueRef.current.delete(roomId);
+            }
+          });
+        aiRoomQueueRef.current.set(roomId, queuedTask);
+      }
+
+      return res.ok;
+    },
+    [
+      isAdminLoggedIn,
+      myChatParticipantId,
+      suzikaOfficialName,
+      suzikaOfficialAvatarUrl,
+      bannerConfig.suzikaAiAutoReplyEnabled,
+      bannerConfig.suzikaAiPersonaPrompt,
+      bannerConfig.backendApiOrigin,
+      bannerConfig.customShareUrl,
+      bannerConfig.bkashNumber,
+      bannerConfig.nagadNumber,
+      bannerConfig.rocketNumber,
+      bannerConfig.defaultPrivateVideoCoins,
+      bannerConfig.photoWatermarkText,
+      photos.length,
+      videos.length,
+      privateVideos.length,
+      userProfile.name,
+      userProfile.avatarUrl,
+      userProfile.avatarText,
+    ]
+  );
+
+  useEffect(() => {
+    if (isAdminLoggedIn) return;
+    const myDmRoom = `dm-${myChatParticipantId}`;
+    const roomMsgs = smartChatMessages
+      .filter((m) => m.roomId === myDmRoom)
+      .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0));
+    const lastRoomMsg = roomMsgs[roomMsgs.length - 1];
+    if (lastRoomMsg && lastRoomMsg.senderRole === 'admin') {
+      setAiReplyError(null);
+      if (!inFlightAiByRoomRef.current.has(myDmRoom)) {
+        setAiReplyingRoomId((prev) => (prev === myDmRoom ? null : prev));
+      }
+    }
+  }, [smartChatMessages, myChatParticipantId, isAdminLoggedIn]);
+
+  const handleMarkSmartChatRoomRead = React.useCallback(
+    (roomId: string) => {
+      const unreadToMark = smartChatMessages.filter((m) => {
+        if (m.roomId !== roomId) return false;
+        return isAdminLoggedIn
+          ? m.senderRole !== 'admin' && m.readByAdmin !== true
+          : m.senderRole === 'admin' && m.readByUser !== true;
+      });
+      if (unreadToMark.length === 0) return;
+
+      const fieldPatch = isAdminLoggedIn ? { readByAdmin: true } : { readByUser: true };
+      const idSet = new Set(unreadToMark.map((m) => m.id));
+
+      setSmartChatMessages((prev) =>
+        prev.map((m) => (idSet.has(m.id) ? { ...m, ...fieldPatch } : m))
+      );
+
+      unreadToMark.slice(0, 25).forEach((m) => {
+        updateDoc(doc(db, 'smartChatMessages', m.id), fieldPatch).catch(() => {});
+      });
+    },
+    [smartChatMessages, isAdminLoggedIn]
+  );
+
+  const handleSmartChatTypingChange = React.useCallback(
+    (typingRoomId: string | null) => {
+      const myName = isAdminLoggedIn
+        ? suzikaOfficialName
+        : userProfile.name?.trim() || 'Guest';
+      setDoc(
+        doc(db, 'smartChatStatus', myChatParticipantId),
+        cleanFirestoreDoc({
+          id: myChatParticipantId,
+          name: myName,
+          avatarUrl: isAdminLoggedIn ? suzikaOfficialAvatarUrl : userProfile.avatarUrl || '',
+          avatarText: isAdminLoggedIn
+            ? suzikaOfficialName.charAt(0).toUpperCase() || 'S'
+            : userProfile.avatarText || myName.charAt(0).toUpperCase() || 'U',
+          role: isAdminLoggedIn ? 'admin' : 'user',
+          isOnline: true,
+          lastSeenAtMs: Date.now(),
+          typingInRoom: typingRoomId || '',
+          typingUpdatedAtMs: typingRoomId ? Date.now() : 0,
+        }),
+        { merge: true }
+      ).catch(() => {});
+    },
+    [
+      isAdminLoggedIn,
+      myChatParticipantId,
+      suzikaOfficialName,
+      suzikaOfficialAvatarUrl,
+      userProfile.name,
+      userProfile.avatarUrl,
+      userProfile.avatarText,
+      deviceId,
+    ]
+  );
+
   const handleUserLogout = () => {
     if (userProfile.phone) {
-      const digits = userProfile.phone.replace(/[^0-9]/g, '');
+      const digits = normalizePhoneDigits(userProfile.phone);
       const userId = `user-${digits || userProfile.phone}`;
       const now = Date.now();
       setRegisteredUsers((prev) =>
@@ -1716,6 +3182,11 @@ export default function App() {
   const handleDeleteRegisteredUser = (userId: string) => {
     setRegisteredUsers((prev) => prev.filter((u) => u.id !== userId));
     deleteDoc(doc(db, 'registeredUsers', userId)).catch(() => {});
+  };
+
+  const handleDeleteGuestVisitor = (visitorId: string) => {
+    setGuestVisitors((prev) => prev.filter((g) => g.id !== visitorId));
+    deleteDoc(doc(db, 'guestVisitors', visitorId)).catch(() => {});
   };
 
   // Handlers with Firestore writes
@@ -1991,58 +3462,17 @@ export default function App() {
     text: string,
     category: 'General' | 'Photo Request' | 'Video Upload' | 'Sponsorship' | 'Bug Report'
   ) => {
-    const senderName = userProfile?.name?.trim() || 'Guest';
-    const msgId = `msg-${Date.now()}`;
-    const newMsg: AdminMessage = {
-      id: msgId,
-      senderName,
-      category,
-      message: text,
-      timestamp: 'Just now',
-      status: 'sent',
-    };
+    const cleanText = text.trim();
+    if (!cleanText) return;
 
-    setAdminMessages((prev) => [newMsg, ...prev]);
-    setDoc(doc(db, 'adminMessages', msgId), cleanFirestoreDoc(newMsg)).catch(() => {});
+    const targetRoomId = isAdminLoggedIn ? 'community' : `dm-${myChatParticipantId}`;
+    const prefixedText = category && category !== 'General' ? `[${category}] ${cleanText}` : cleanText;
 
-    // Simulate smart Admin response after 1.8 seconds
-    setTimeout(() => {
-      soundFX.playSuccess();
-      const adminReplyText =
-        category === 'Photo Request'
-          ? `Hi ${senderName}, our curators received your photo suggestion! We will curate 5 new slots for this category in the next sync.`
-          : category === 'Video Upload'
-          ? `Thanks for your reel submission! We are reviewing the video format for HD compatibility.`
-          : category === 'Sponsorship'
-          ? `Hello from SUZIKA Partnerships! We have received your inquiry regarding banner slot integration.`
-          : `Thanks for reaching out! The SUZIKA team has verified your note and is actively monitoring your account.`;
-
-      const replyData = {
-        adminName: 'SUZIKA Admin Desk',
-        text: adminReplyText,
-        timestamp: 'Just now',
-      };
-
-      setAdminMessages((prev) =>
-        prev.map((m) => (m.id === msgId ? { ...m, status: 'replied', reply: replyData } : m))
-      );
-
-      updateDoc(doc(db, 'adminMessages', msgId), {
-        status: 'replied',
-        reply: replyData,
-      }).catch(() => {});
-
-      setNotifications((prev) => [
-        {
-          id: `notif-${Date.now()}`,
-          type: 'admin',
-          title: 'Admin Replied to You',
-          message: adminReplyText,
-          time: 'Just now',
-        },
-        ...prev,
-      ]);
-    }, 1800);
+    void handleSendSmartChatMessage({
+      roomId: targetRoomId,
+      text: prefixedText,
+    });
+    setIsSmartChatOpen(true);
   };
 
   const handleAddPhoto = async (photo: PhotoItem): Promise<boolean> => {
@@ -2580,6 +4010,46 @@ export default function App() {
       .catch((err) => console.warn('Server save-banner notice:', err));
   };
 
+  const handleUpdateFeaturedAppLink = async (
+    nextConfig: FeaturedAppLinkConfig
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const safeUrl = normalizeSafeHttpUrl(nextConfig.url);
+    if (!safeUrl) {
+      return { ok: false, error: 'Only valid HTTP or HTTPS website URLs are allowed.' };
+    }
+    if (nextConfig.imageUrl && !isSafeImageSource(nextConfig.imageUrl)) {
+      return { ok: false, error: 'Thumbnail image URL is not safe or valid.' };
+    }
+
+    const stamped = normalizeFeaturedAppLinkConfig(
+      {
+        ...nextConfig,
+        url: safeUrl,
+        updatedAtMs: Date.now(),
+      },
+      featuredAppLink,
+      true
+    );
+    const cleaned = cleanFirestoreDoc(stamped);
+
+    try {
+      const res = await saveDocToFirestoreReliable('settings', 'featuredAppLink', cleaned);
+      if (!res.ok) {
+        handleFirestoreError(
+          new Error(res.error || 'Firestore write rejected'),
+          OperationType.WRITE,
+          'settings/featuredAppLink'
+        );
+        return { ok: false, error: res.error || 'Firestore write rejected' };
+      }
+      setFeaturedAppLink(stamped);
+      return { ok: true };
+    } catch (err: any) {
+      const info = handleFirestoreError(err, OperationType.WRITE, 'settings/featuredAppLink');
+      return { ok: false, error: info.error };
+    }
+  };
+
   // Private VIP Gallery & Coin Recharge Handlers
   const handleAddPrivateVideo = async (video: PrivateVideoItem) => {
     setPrivateVideos((prev) => {
@@ -2588,19 +4058,146 @@ export default function App() {
       updated.sort(sortMediaNewestFirst);
       return updated;
     });
-    await setDoc(doc(db, 'privateVideos', video.id), cleanFirestoreDoc(video)).catch((err) => {
+    await saveDocToFirestoreReliable('privateVideos', video.id, cleanFirestoreDoc(video)).catch((err) => {
       console.warn('Private video Firestore write error:', err);
     });
   };
 
   const handleDeletePrivateVideo = (videoId: string) => {
+    deletedVideoIdsRef.current.add(videoId);
     setPrivateVideos((prev) => prev.filter((v) => v.id !== videoId));
+    deletePersistentPrivateVideo(videoId).catch(() => {});
     deleteDoc(doc(db, 'privateVideos', videoId)).catch(() => {});
     deleteVideoChunksFromFirestore(videoId).catch(() => {});
     deleteLocalVideoBlob(videoId);
+    syncDeletedMetaToFirestore();
     if (selectedPrivateVideo?.id === videoId) {
       setSelectedPrivateVideo(null);
     }
+  };
+
+  const handleUpdatePrivateVideo = async (updatedVideo: PrivateVideoItem) => {
+    const stamped: PrivateVideoItem = {
+      ...updatedVideo,
+      updatedAtMs: Date.now(),
+    };
+    setPrivateVideos((prev) => {
+      const next = prev.map((v) => (v.id === stamped.id ? stamped : v));
+      next.sort(sortMediaNewestFirst);
+      return next;
+    });
+    if (selectedPrivateVideo?.id === stamped.id) {
+      setSelectedPrivateVideo(stamped);
+    }
+    const cleaned = cleanFirestoreDoc(stamped);
+    await saveDocToFirestoreReliable('privateVideos', stamped.id, cleaned).catch((err) => {
+      console.warn('Private video Firestore update error:', err);
+    });
+  };
+
+  const handleApplyGlobalFreePreviewToAll = async (seconds: number) => {
+    const cleanSeconds = Math.max(0, Math.floor(seconds));
+    const now = Date.now();
+    const updatedConfig: AppBannerConfig = {
+      ...bannerConfig,
+      privateFreePreviewEnabled: cleanSeconds > 0,
+      privateFreePreviewSeconds: cleanSeconds,
+    };
+    handleUpdateBannerConfig(updatedConfig);
+
+    const targets = [...privateVideos];
+    setPrivateVideos((prev) =>
+      prev.map((v) => ({
+        ...v,
+        freePreviewSeconds: cleanSeconds,
+        updatedAtMs: now,
+      }))
+    );
+
+    const CONCURRENCY = 6;
+    let idx = 0;
+    const runWorker = async () => {
+      while (idx < targets.length) {
+        const cur = targets[idx++];
+        const updatedItem: PrivateVideoItem = {
+          ...cur,
+          freePreviewSeconds: cleanSeconds,
+          updatedAtMs: now,
+        };
+        await saveDocToFirestoreReliable('privateVideos', cur.id, cleanFirestoreDoc(updatedItem)).catch(() => {});
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length || 1) }, () => runWorker()));
+  };
+
+  const handleBatchUpdatePrivateVideosPreviewSeconds = async (
+    videoIds: string[],
+    seconds: number | undefined,
+    coinPriceOverride?: number
+  ) => {
+    const idSet = new Set(videoIds);
+    if (idSet.size === 0) return;
+    const now = Date.now();
+    const cleanSeconds =
+      typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0
+        ? Math.floor(seconds)
+        : undefined;
+    const cleanCoins =
+      typeof coinPriceOverride === 'number' && Number.isFinite(coinPriceOverride) && coinPriceOverride >= 1
+        ? Math.floor(coinPriceOverride)
+        : undefined;
+
+    const targets = privateVideos.filter((v) => idSet.has(v.id));
+    setPrivateVideos((prev) =>
+      prev.map((v) => {
+        if (!idSet.has(v.id)) return v;
+        const next: PrivateVideoItem = {
+          ...v,
+          ...(cleanCoins !== undefined ? { coinPrice: cleanCoins } : {}),
+          updatedAtMs: now,
+        };
+        if (cleanSeconds === undefined) {
+          delete next.freePreviewSeconds;
+        } else {
+          next.freePreviewSeconds = cleanSeconds;
+        }
+        return next;
+      })
+    );
+
+    if (selectedPrivateVideo && idSet.has(selectedPrivateVideo.id)) {
+      const nextSelected: PrivateVideoItem = {
+        ...selectedPrivateVideo,
+        ...(cleanCoins !== undefined ? { coinPrice: cleanCoins } : {}),
+        updatedAtMs: now,
+      };
+      if (cleanSeconds === undefined) {
+        delete nextSelected.freePreviewSeconds;
+      } else {
+        nextSelected.freePreviewSeconds = cleanSeconds;
+      }
+      setSelectedPrivateVideo(nextSelected);
+    }
+
+    const CONCURRENCY = 6;
+    let idx = 0;
+    const runWorker = async () => {
+      while (idx < targets.length) {
+        const cur = targets[idx++];
+        const updatedItem: PrivateVideoItem = {
+          ...cur,
+          ...(cleanCoins !== undefined ? { coinPrice: cleanCoins } : {}),
+          updatedAtMs: now,
+        };
+        if (cleanSeconds === undefined) {
+          delete updatedItem.freePreviewSeconds;
+        } else {
+          updatedItem.freePreviewSeconds = cleanSeconds;
+        }
+        await saveDocToFirestoreReliable('privateVideos', cur.id, cleanFirestoreDoc(updatedItem)).catch(() => {});
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length || 1) }, () => runWorker()));
   };
 
   const handleSubmitRechargeRequest = async (payload: {
@@ -2616,7 +4213,10 @@ export default function App() {
     const userId = `user-${cleanPhone.replace(/[^0-9]/g, '') || Date.now()}`;
 
     if (!userProfile.isLoggedIn || !userProfile.phone) {
-      handleUserLogin(payload.name, cleanPhone);
+      const loginRes = handleUserLogin(payload.name, cleanPhone);
+      if (!loginRes.ok) {
+        throw new Error(loginRes.error || 'এই ডিভাইসে একটির বেশি অ্যাকাউন্ট খোলা যাবে না।');
+      }
     }
 
     const reqDoc: CoinRechargeRequest = {
@@ -2682,6 +4282,8 @@ export default function App() {
       likedPhotoIds: existingUser?.likedPhotoIds || [],
       likedVideoIds: existingUser?.likedVideoIds || [],
       coins: nextCoins,
+      ...(typeof existingUser?.freeSmsUsed === 'number' ? { freeSmsUsed: existingUser.freeSmsUsed } : {}),
+      ...(existingUser?.deviceId ? { deviceId: existingUser.deviceId } : {}),
       unlockedPrivateVideoIds: existingUser?.unlockedPrivateVideoIds || [],
     };
 
@@ -2710,6 +4312,99 @@ export default function App() {
       cleanFirestoreDoc({ ...req, status: 'rejected', processedAtMs }),
       { merge: true }
     ).catch(() => {});
+  };
+
+  const handleRequestPaymentNumber = async (payload: {
+    name?: string;
+    phone: string;
+    method: 'bkash' | 'nagad' | 'rocket';
+    pkg: CoinPackage;
+  }): Promise<PaymentNumberRequest> => {
+    const cleanPhone = payload.phone.trim();
+    const digits = normalizePhoneDigits(cleanPhone);
+    const requesterId = digits ? `user-${digits}` : myChatParticipantId;
+    const finalName = (payload.name || userProfile.name || `User ${cleanPhone.slice(-4) || 'VIP'}`).trim();
+
+    if ((!userProfile.isLoggedIn || !userProfile.phone) && cleanPhone.length >= 6) {
+      const loginRes = handleUserLogin(finalName, cleanPhone);
+      if (!loginRes.ok) {
+        throw new Error(loginRes.error || 'এই ডিভাইসে একটির বেশি অ্যাকাউন্ট খোলা যাবে না।');
+      }
+    }
+
+    const reqDoc: PaymentNumberRequest = {
+      id: `numreq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      requesterId,
+      userName: finalName,
+      userPhone: cleanPhone,
+      method: payload.method,
+      packageId: payload.pkg.id,
+      coins: payload.pkg.coins,
+      amountBdt: payload.pkg.priceBdt,
+      status: 'pending',
+      createdAt: new Date().toLocaleString(),
+      createdAtMs: Date.now(),
+    };
+
+    setPaymentNumberRequests((prev) => [reqDoc, ...prev]);
+
+    try {
+      await setDoc(doc(db, 'paymentNumberRequests', reqDoc.id), cleanFirestoreDoc(reqDoc));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, 'paymentNumberRequests', { rethrow: true });
+    }
+
+    return reqDoc;
+  };
+
+  const handleApprovePaymentNumberRequest = async (
+    req: PaymentNumberRequest,
+    customNumber?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const fallbackNum =
+      req.method === 'bkash'
+        ? bannerConfig.bkashNumber
+        : req.method === 'nagad'
+        ? bannerConfig.nagadNumber
+        : bannerConfig.rocketNumber;
+    const numberToSend = String(customNumber ?? fallbackNum ?? '').trim();
+    if (!numberToSend) {
+      return { ok: false, error: `Please enter a ${req.method.toUpperCase()} number before approving.` };
+    }
+
+    const processedAtMs = Date.now();
+    const updated: PaymentNumberRequest = {
+      ...req,
+      status: 'approved',
+      approvedNumber: numberToSend,
+      processedAtMs,
+    };
+
+    setPaymentNumberRequests((prev) => prev.map((r) => (r.id === req.id ? updated : r)));
+
+    try {
+      await setDoc(doc(db, 'paymentNumberRequests', req.id), cleanFirestoreDoc(updated), { merge: true });
+      return { ok: true };
+    } catch (err: any) {
+      handleFirestoreError(err, OperationType.UPDATE, 'paymentNumberRequests');
+      return { ok: false, error: err?.message || 'Failed to approve payment number request.' };
+    }
+  };
+
+  const handleRejectPaymentNumberRequest = async (req: PaymentNumberRequest) => {
+    if (req.status !== 'pending') return;
+    const processedAtMs = Date.now();
+    const updated: PaymentNumberRequest = {
+      ...req,
+      status: 'rejected',
+      processedAtMs,
+    };
+    setPaymentNumberRequests((prev) => prev.map((r) => (r.id === req.id ? updated : r)));
+    try {
+      await setDoc(doc(db, 'paymentNumberRequests', req.id), cleanFirestoreDoc(updated), { merge: true });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, 'paymentNumberRequests');
+    }
   };
 
   const handleGiftUserCoins = (userId: string, coinsDelta: number) => {
@@ -3002,36 +4697,36 @@ export default function App() {
               </span>
               <span className="tracking-wide uppercase text-[11px] font-black flex items-center gap-1">
                 <Crown className="w-3.5 h-3.5 fill-black" />
-                <span>Suzika Admin Active ({adminThemeColor.toUpperCase()} থিম)</span>
+                <span>Suzika Admin Active ({adminThemeColor.toUpperCase()} Theme)</span>
               </span>
             </div>
 
             <div className="flex items-center gap-2">
               {/* Color Theme Selector for Admin */}
               <div className="flex items-center gap-1 bg-black/25 px-2 py-0.5 rounded-lg border border-black/20">
-                <span className="text-[10px] text-black font-bold hidden xs:inline">রং:</span>
+                <span className="text-[10px] text-black font-bold hidden xs:inline">Theme:</span>
                 <button
                   type="button"
                   onClick={() => handleSelectAdminTheme('gold')}
-                  title="Royal Gold Theme (সোনালী থিম)"
+                  title="Royal Gold Theme"
                   className={`w-3.5 h-3.5 rounded-full bg-[#ffd700] border transition-transform ${adminThemeColor === 'gold' ? 'border-black scale-125 shadow-sm' : 'border-transparent opacity-60 hover:opacity-100'}`}
                 />
                 <button
                   type="button"
                   onClick={() => handleSelectAdminTheme('ruby')}
-                  title="Ruby Crimson Theme (রুবি লাল থিম)"
+                  title="Ruby Crimson Theme"
                   className={`w-3.5 h-3.5 rounded-full bg-[#e63946] border transition-transform ${adminThemeColor === 'ruby' ? 'border-black scale-125 shadow-sm' : 'border-transparent opacity-60 hover:opacity-100'}`}
                 />
                 <button
                   type="button"
                   onClick={() => handleSelectAdminTheme('emerald')}
-                  title="Emerald VIP Theme (পান্না সবুজ থিম)"
+                  title="Emerald VIP Theme"
                   className={`w-3.5 h-3.5 rounded-full bg-[#2a9d8f] border transition-transform ${adminThemeColor === 'emerald' ? 'border-black scale-125 shadow-sm' : 'border-transparent opacity-60 hover:opacity-100'}`}
                 />
                 <button
                   type="button"
                   onClick={() => handleSelectAdminTheme('cyber')}
-                  title="Cyber Neon Theme (বেগুনি নিয়ন থিম)"
+                  title="Cyber Neon Theme"
                   className={`w-3.5 h-3.5 rounded-full bg-[#8338ec] border transition-transform ${adminThemeColor === 'cyber' ? 'border-black scale-125 shadow-sm' : 'border-transparent opacity-60 hover:opacity-100'}`}
                 />
               </div>
@@ -3044,7 +4739,7 @@ export default function App() {
                   }}
                   className="px-2.5 py-0.5 rounded-md bg-black/20 hover:bg-black/35 text-black text-[11px] font-bold"
                 >
-                  ড্যাশবোর্ড
+                  Dashboard
                 </button>
               )}
 
@@ -3052,10 +4747,10 @@ export default function App() {
               <button
                 onClick={handleExitAdminMode}
                 className="px-3 py-1 rounded-lg bg-black text-[#ffd700] hover:bg-black/85 font-black text-xs flex items-center gap-1 shadow-md active:scale-95 transition-all"
-                title="অ্যাডমিন কন্ট্রোল থেকে বের হয়ে সাধারণ মোডে ফিরে যান"
+                title="Exit Admin control and return to standard mode"
               >
                 <LogOut className="w-3.5 h-3.5 text-amber-400" />
-                <span>বের হন (Exit)</span>
+                <span>Exit Admin</span>
               </button>
             </div>
           </div>
@@ -3109,6 +4804,13 @@ export default function App() {
 
         {/* Main Content View Switcher */}
         <main className="flex-1 min-w-0 w-full max-w-full px-1.5 py-2 sm:p-5 overflow-x-clip">
+          {/* 1. Slim Top Banner Ad aligned to tab grid width underneath Header */}
+          {currentTab !== 'admin' && (
+            <div className={`w-full ${currentTab === 'private' ? 'max-w-3xl' : 'max-w-2xl'} mx-auto mb-2.5 overflow-hidden`}>
+              <BannerAd320x50 placement={`header-${currentTab}`} config={bannerConfig} className="!my-0" />
+            </div>
+          )}
+
           {currentTab === 'home' && (
             <HomeView
               key={`home-${unlockRevision}`}
@@ -3127,6 +4829,8 @@ export default function App() {
               isPwaInstalled={isPwaInstalled}
               isInstallable={isInstallable}
               onInstallAppClick={() => handleOneTapInstallOrModal()}
+              onOpenChat={() => setIsSmartChatOpen(true)}
+              unreadChatCount={smartChatUnreadCount}
             />
           )}
 
@@ -3239,9 +4943,32 @@ export default function App() {
             {currentTab === 'profile' && (
               <ProfileView
                 userProfile={userProfile}
-                onUpdateProfile={(updated) => setUserProfile((p) => ({ ...p, ...updated }))}
+                onUpdateProfile={(updated) => {
+                  setUserProfile((p) => {
+                    const next = { ...p, ...updated };
+                    if (next.isLoggedIn && next.phone) {
+                      const digits = normalizePhoneDigits(next.phone);
+                      const userId = `user-${digits || next.phone}`;
+                      saveDocToFirestoreReliable(
+                        'registeredUsers',
+                        userId,
+                        cleanFirestoreDoc({
+                          id: userId,
+                          name: next.name || 'SUZIKA User',
+                          phone: next.phone,
+                          avatarUrl: next.avatarUrl || '',
+                          avatarText: next.avatarText || (next.name?.charAt(0).toUpperCase() || 'U'),
+                          isActive: true,
+                          lastActiveAtMs: Date.now(),
+                        })
+                      ).catch(() => {});
+                    }
+                    return next;
+                  });
+                }}
                 onUserLogin={handleUserLogin}
                 onUserLogout={handleUserLogout}
+                boundAccountHint={deviceBoundAccount}
                 adminMessages={adminMessages}
                 onSendMessageToAdmin={handleSendMessageToAdmin}
                 viewMode={viewMode}
@@ -3257,10 +4984,19 @@ export default function App() {
                 videoLikesCount={(userProfile?.likedVideoIds || []).length}
                 onNavigateToAdmin={() => setIsAdminPinModalOpen(true)}
                 bannerConfig={bannerConfig}
+                featuredAppLink={featuredAppLink}
                 isAdmin={isAdminLoggedIn}
                 isPwaInstalled={isPwaInstalled}
                 onOpenInstallModal={() => handleOneTapInstallOrModal()}
                 onRequireLogin={requireLoginForAction}
+                onManageTelegramLinks={() => {
+                  setAdminRequestedSection('telegram');
+                  setCurrentTab('admin');
+                }}
+                onManageFeaturedAppLink={() => {
+                  setAdminRequestedSection('featured_link');
+                  setCurrentTab('admin');
+                }}
               />
             )}
 
@@ -3272,14 +5008,20 @@ export default function App() {
                 adminMessages={adminMessages}
                 registeredUsers={registeredUsers}
                 onDeleteRegisteredUser={handleDeleteRegisteredUser}
+                guestVisitors={guestVisitors}
+                onDeleteGuestVisitor={handleDeleteGuestVisitor}
                 bannerConfig={bannerConfig}
                 onUpdateBannerConfig={handleUpdateBannerConfig}
+                featuredAppLink={featuredAppLink}
+                onUpdateFeaturedAppLink={handleUpdateFeaturedAppLink}
                 onDeletePhoto={handleDeletePhoto}
                 onDeleteMultiplePhotos={handleDeleteMultiplePhotos}
                 onEditPhoto={handleEditPhoto}
+                onPreviewPhoto={(photo) => setSelectedPhoto(photo)}
                 onDeleteVideo={handleDeleteVideo}
                 onDeleteMultipleVideos={handleDeleteMultipleVideos}
                 onEditVideo={handleEditVideo}
+                onPlayVideo={(video) => setSelectedVideo(video)}
                 onDeleteComment={handleDeleteComment}
                 onAdminReplyComment={handleAdminReplyComment}
                 onAdminReplyUserMessage={handleAdminReplyUserMessage}
@@ -3300,23 +5042,30 @@ export default function App() {
                 onPreviewTimedAd={() => setIsTimedAdOpen(true)}
                 privateVideos={privateVideos}
                 coinRechargeRequests={coinRechargeRequests}
+                paymentNumberRequests={paymentNumberRequests}
                 onAddPrivateVideo={handleAddPrivateVideo}
+                onUpdatePrivateVideo={handleUpdatePrivateVideo}
+                onPlayPrivateVideo={(pv) => setSelectedPrivateVideo(pv)}
+                onApplyGlobalFreePreviewToAll={handleApplyGlobalFreePreviewToAll}
+                onBatchUpdatePrivateVideosPreviewSeconds={handleBatchUpdatePrivateVideosPreviewSeconds}
                 onDeletePrivateVideo={handleDeletePrivateVideo}
                 onApproveRechargeRequest={handleApproveRechargeRequest}
                 onRejectRechargeRequest={handleRejectRechargeRequest}
+                onApprovePaymentNumberRequest={handleApprovePaymentNumberRequest}
+                onRejectPaymentNumberRequest={handleRejectPaymentNumberRequest}
                 onGiftUserCoins={handleGiftUserCoins}
+                onOpenSmartChat={() => setIsSmartChatOpen(true)}
+                smartChatUnreadCount={smartChatUnreadCount}
+                smartChatMessages={smartChatMessages}
+                onOpenChatWithUser={(target) => {
+                  setRequestedSmartChatTarget({ ...target, seq: Date.now() });
+                  setIsSmartChatOpen(true);
+                }}
                 initialSection={adminRequestedSection}
               />
             )}
           </Suspense>
         </main>
-
-        {/* Web-Only Sticky Compact Ad Slot above Bottom Navigation (Android APK uses native AdMob Banner) */}
-        {currentTab !== 'admin' && !isNativeAndroidAdMobAvailable() && (bannerConfig.enableAds || bannerConfig.enableWebAdSense) && (
-          <div className="px-1.5 sm:px-3 pb-1">
-            <AdBanner slotName="web-footer-compact" format="compact" config={bannerConfig} className="!my-1" />
-          </div>
-        )}
 
         {/* Bottom Tab Navigation Bar */}
         <Navigation
@@ -3494,6 +5243,13 @@ export default function App() {
             nextVideoSlotNumber={videos.reduce((max, v) => Math.max(max, Number(v.slotNumber) || 0), 0) + 1}
             nextPrivateSlotNumber={privateVideos.reduce((max, v) => Math.max(max, Number(v.slotNumber) || 0), 0) + 1}
             defaultPrivateCoinPrice={bannerConfig.defaultPrivateVideoCoins || 50}
+            defaultPrivateFreePreviewSeconds={
+              bannerConfig.privateFreePreviewEnabled === false
+                ? 0
+                : typeof bannerConfig.privateFreePreviewSeconds === 'number'
+                ? bannerConfig.privateFreePreviewSeconds
+                : 2
+            }
             userProfile={userProfile}
           />
         )}
@@ -3516,7 +5272,10 @@ export default function App() {
               pendingLoginActionRef.current = null;
             }}
             onLogin={(name, phone, avatarUrl) => {
-              handleUserLogin(name, phone, avatarUrl);
+              const res = handleUserLogin(name, phone, avatarUrl);
+              if (!res.ok) {
+                return res;
+              }
               setIsGlobalLoginModalOpen(false);
               setLoginPromptReason(null);
               const pendingAction = pendingLoginActionRef.current;
@@ -3524,11 +5283,13 @@ export default function App() {
               if (pendingAction) {
                 window.setTimeout(() => pendingAction(), 60);
               }
+              return res;
             }}
             initialName={userProfile?.name}
             initialPhone={userProfile?.phone}
             initialAvatarUrl={userProfile?.avatarUrl}
             reasonText={loginPromptReason}
+            boundAccountHint={deviceBoundAccount}
           />
         )}
 
@@ -3615,8 +5376,11 @@ export default function App() {
               selectedPrivateVideo && (userProfile.unlockedPrivateVideoIds || []).includes(selectedPrivateVideo.id)
             )}
             isAdmin={isAdminLoggedIn}
+            bannerConfig={bannerConfig}
             onUnlockWithCoins={handleUnlockPrivateVideoWithCoins}
             onOpenRecharge={() => setIsCoinRechargeOpen(true)}
+            onAdminUpdateVideo={handleUpdatePrivateVideo}
+            onAdminDeleteVideo={handleDeletePrivateVideo}
           />
         )}
 
@@ -3629,6 +5393,17 @@ export default function App() {
             userRequests={coinRechargeRequests.filter(
               (r) => !userProfile.phone || r.userPhone === userProfile.phone
             )}
+            userNumberRequests={paymentNumberRequests.filter((r) => {
+              const userId = userProfile.phone
+                ? `user-${normalizePhoneDigits(userProfile.phone) || userProfile.phone}`
+                : myChatParticipantId;
+              return (
+                r.requesterId === userId ||
+                r.requesterId === myChatParticipantId ||
+                (Boolean(userProfile.phone) && r.userPhone === userProfile.phone)
+              );
+            })}
+            onRequestPaymentNumber={handleRequestPaymentNumber}
             onSubmitRechargeRequest={handleSubmitRechargeRequest}
           />
         )}
@@ -3646,6 +5421,53 @@ export default function App() {
           />
         )}
       </Suspense>
+
+      {/* Premium Smart Chat Floating Button & Real-Time Messaging Window */}
+      <SmartChatWidget
+        isOpen={isSmartChatOpen}
+        onOpenChange={setIsSmartChatOpen}
+        requestedTarget={requestedSmartChatTarget}
+        messages={smartChatMessages}
+        participantStatuses={smartChatStatuses}
+        registeredUsers={registeredUsers}
+        userProfile={userProfile}
+        isAdmin={isAdminLoggedIn}
+        myParticipantId={myChatParticipantId}
+        onSendMessage={handleSendSmartChatMessage}
+        onMarkRoomRead={handleMarkSmartChatRoomRead}
+        onTypingChange={handleSmartChatTypingChange}
+        onOpenLogin={() => {
+          setIsSmartChatOpen(false);
+          setLoginPromptReason(
+            deviceBoundAccount
+              ? `এই ডিভাইসের নিবন্ধিত অ্যাকাউন্ট (${deviceBoundAccount.phone}) দিয়ে লগইন করুন।`
+              : '২০টি ফ্রি SMS ও চ্যাট সুবিধা পেতে আপনার অ্যাকাউন্ট খুলুন।'
+          );
+          setIsGlobalLoginModalOpen(true);
+        }}
+        chatQuota={chatQuotaStatus}
+        onOpenCoinRecharge={() => setIsCoinRechargeOpen(true)}
+        officialName={suzikaOfficialName}
+        officialAvatarUrl={suzikaOfficialAvatarUrl}
+        aiAutoReplyEnabled={bannerConfig.suzikaAiAutoReplyEnabled !== false}
+        onToggleAiAutoReply={(enabled) =>
+          handleUpdateBannerConfig({
+            ...bannerConfig,
+            suzikaAiAutoReplyEnabled: enabled,
+          })
+        }
+        aiReplyingRoomId={aiReplyingRoomId}
+        aiReplyError={aiReplyError}
+        onClearAiReplyError={() => setAiReplyError(null)}
+        hideFloatingButton={Boolean(
+          selectedPhoto ||
+            selectedVideo ||
+            selectedPrivateVideo ||
+            isUploadOpen ||
+            isAdminPinModalOpen ||
+            isGlobalLoginModalOpen
+        )}
+      />
 
       {/* Non-intrusive offline mode banner for installed phone PWA */}
       <OfflineIndicator />

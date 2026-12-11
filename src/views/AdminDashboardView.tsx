@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { 
   ShieldCheck, 
   LayoutGrid, 
@@ -40,7 +40,11 @@ import {
   XCircle,
   Clock,
   Link2,
-  ExternalLink
+  ExternalLink,
+  Play,
+  Bot,
+  Camera,
+  Send
 } from 'lucide-react';
 import {
   PhotoItem,
@@ -50,17 +54,20 @@ import {
   AppBannerConfig,
   CategoryType,
   UserAccount,
+  GuestVisitor,
   PrivateVideoItem,
   PrivateGalleryName,
   CoinRechargeRequest,
+  PaymentNumberRequest,
   LinkPreviewVariant,
+  SmartChatMessage,
+  FeaturedAppLinkConfig,
 } from '../types';
 import { REAL_ADMOB_CONFIG, TEST_ADMOB_CONFIG, PRIVATE_GALLERIES } from '../data/initialData';
 import { soundFX } from '../utils/audio';
 import { compressImageFile, fitImageForLinkPreview, preparePhotoForUpload } from '../utils/imageCompressor';
-import { AdBanner } from '../components/AdBanner';
 import { copyToClipboard } from '../utils/clipboard';
-import { buildPreviewVariantUrl, buildPublicShareUrl, shareAppWithLogo } from '../utils/share';
+import { buildPreviewVariantUrl, buildPublicShareUrl, buildImoShareUrl, shareAppWithLogo } from '../utils/share';
 import { formatLikes, formatExactDateTime, formatActiveTime } from '../utils/formatters';
 import { extractVideoMeta, getLocalVideoBlob, saveLocalVideoBlob } from '../utils/videoStorage';
 import { parseAdsterraTag } from '../utils/adsterraTagParser';
@@ -79,12 +86,22 @@ import {
 import { db, collection, getDocs, doc, deleteDoc } from '../firebase';
 import { cleanFirestoreDoc } from '../utils/cleanFirestoreDoc';
 import { isSameOriginLocalApkUrl, isValidRealApkUrl, resolveDirectApkDownloadUrl } from '../utils/deviceDetection';
+import { AutoScrollSentinel } from '../components/AutoScrollSentinel';
 import {
   getAdminPhotoBlurMode,
   getAdminVideoBlurMode,
   getMediaCoinPrice,
   revokeMediaUnlock,
 } from '../utils/unlockStore';
+import {
+  FREE_PREVIEW_PRESETS,
+  getGlobalFreePreviewSeconds,
+} from '../utils/privatePreview';
+import { AdminPrivateVideoCard } from '../components/AdminPrivateVideoCard';
+import { AdminHeroBannerManager } from '../components/AdminHeroBannerManager';
+import { AdminTelegramLinksManager } from '../components/AdminTelegramLinksManager';
+import { AdminFeaturedAppLinkManager } from '../components/AdminFeaturedAppLinkManager';
+import { DEFAULT_FEATURED_APP_LINK } from '../utils/safeUrl';
 
 interface AdminDashboardViewProps {
   photos: PhotoItem[];
@@ -93,14 +110,20 @@ interface AdminDashboardViewProps {
   adminMessages: AdminMessage[];
   registeredUsers?: UserAccount[];
   onDeleteRegisteredUser?: (userId: string) => void;
+  guestVisitors?: GuestVisitor[];
+  onDeleteGuestVisitor?: (visitorId: string) => void;
   bannerConfig: AppBannerConfig;
   onUpdateBannerConfig: (config: AppBannerConfig) => void;
+  featuredAppLink?: FeaturedAppLinkConfig;
+  onUpdateFeaturedAppLink?: (config: FeaturedAppLinkConfig) => Promise<{ ok: boolean; error?: string }>;
   onDeletePhoto: (photoId: string) => void;
   onDeleteMultiplePhotos?: (photoIds: string[]) => void;
   onEditPhoto: (photo: PhotoItem) => void;
+  onPreviewPhoto?: (photo: PhotoItem) => void;
   onDeleteVideo: (videoId: string) => void;
   onDeleteMultipleVideos?: (videoIds: string[]) => void;
   onEditVideo: (video: VideoItem) => void;
+  onPlayVideo?: (video: VideoItem) => void;
   onDeleteComment: (commentId: string) => void;
   onAdminReplyComment: (commentId: string, replyText: string) => void;
   onAdminReplyUserMessage: (messageId: string, replyText: string) => void;
@@ -115,12 +138,36 @@ interface AdminDashboardViewProps {
   onPreviewTimedAd?: () => void;
   privateVideos?: PrivateVideoItem[];
   coinRechargeRequests?: CoinRechargeRequest[];
+  paymentNumberRequests?: PaymentNumberRequest[];
   onAddPrivateVideo?: (video: PrivateVideoItem) => Promise<void> | void;
+  onUpdatePrivateVideo?: (video: PrivateVideoItem) => Promise<void> | void;
+  onPlayPrivateVideo?: (video: PrivateVideoItem) => void;
+  onApplyGlobalFreePreviewToAll?: (seconds: number) => Promise<void> | void;
+  onBatchUpdatePrivateVideosPreviewSeconds?: (
+    videoIds: string[],
+    seconds: number | undefined,
+    coinPriceOverride?: number
+  ) => Promise<void> | void;
   onDeletePrivateVideo?: (videoId: string) => void;
   onApproveRechargeRequest?: (req: CoinRechargeRequest) => Promise<void> | void;
   onRejectRechargeRequest?: (req: CoinRechargeRequest) => Promise<void> | void;
+  onApprovePaymentNumberRequest?: (
+    req: PaymentNumberRequest,
+    customNumber?: string
+  ) => Promise<{ ok: boolean; error?: string }> | void;
+  onRejectPaymentNumberRequest?: (req: PaymentNumberRequest) => Promise<void> | void;
   onGiftUserCoins?: (userId: string, coinsDelta: number) => void;
-  initialSection?: 'overview' | 'users' | 'photos' | 'videos' | 'private' | 'comments' | 'inbox' | 'ads' | 'banners' | 'backup';
+  onOpenSmartChat?: () => void;
+  smartChatUnreadCount?: number;
+  smartChatMessages?: SmartChatMessage[];
+  onOpenChatWithUser?: (target: {
+    roomId: string;
+    displayName?: string;
+    avatarUrl?: string;
+    avatarText?: string;
+    phone?: string;
+  }) => void;
+  initialSection?: 'overview' | 'users' | 'photos' | 'videos' | 'private' | 'comments' | 'inbox' | 'ads' | 'banners' | 'telegram' | 'featured_link' | 'backup';
 }
 
 const CATEGORIES: CategoryType[] = [
@@ -141,14 +188,20 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   adminMessages,
   registeredUsers = [],
   onDeleteRegisteredUser,
+  guestVisitors = [],
+  onDeleteGuestVisitor,
   bannerConfig,
   onUpdateBannerConfig,
+  featuredAppLink,
+  onUpdateFeaturedAppLink,
   onDeletePhoto,
   onDeleteMultiplePhotos,
   onEditPhoto,
+  onPreviewPhoto,
   onDeleteVideo,
   onDeleteMultipleVideos,
   onEditVideo,
+  onPlayVideo,
   onDeleteComment,
   onAdminReplyComment,
   onAdminReplyUserMessage,
@@ -163,11 +216,22 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   onPreviewTimedAd,
   privateVideos = [],
   coinRechargeRequests = [],
+  paymentNumberRequests = [],
   onAddPrivateVideo,
+  onUpdatePrivateVideo,
+  onPlayPrivateVideo,
+  onApplyGlobalFreePreviewToAll,
+  onBatchUpdatePrivateVideosPreviewSeconds,
   onDeletePrivateVideo,
   onApproveRechargeRequest,
   onRejectRechargeRequest,
+  onApprovePaymentNumberRequest,
+  onRejectPaymentNumberRequest,
   onGiftUserCoins,
+  onOpenSmartChat,
+  smartChatUnreadCount = 0,
+  smartChatMessages = [],
+  onOpenChatWithUser,
   initialSection,
 }) => {
   // Admin lock authentication - Always requires password
@@ -200,7 +264,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setPinError(null);
     } else {
       soundFX.playPop();
-      setPinError('ভুল পাসওয়ার্ড! আপনার গোপন পাসকোডটি সঠিকভাবে দিন।');
+      setPinError('Incorrect passcode! Please enter your secret Admin PIN.');
     }
   };
 
@@ -221,16 +285,31 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     onNavigateTab?.('home');
   };
 
-  const [activeSection, setActiveSection] = useState<'overview' | 'users' | 'photos' | 'videos' | 'private' | 'comments' | 'inbox' | 'ads' | 'banners' | 'backup'>(initialSection || 'overview');
+  const [activeSection, setActiveSection] = useState<'overview' | 'users' | 'photos' | 'videos' | 'private' | 'comments' | 'inbox' | 'ads' | 'banners' | 'telegram' | 'featured_link' | 'backup'>(initialSection || 'overview');
+
+  React.useEffect(() => {
+    if (initialSection) {
+      setActiveSection(initialSection);
+    }
+  }, [initialSection]);
   const [userSearchQuery, setUserSearchQuery] = useState('');
-  const [visibleAdminUsers, setVisibleAdminUsers] = useState(24);
+  const [userListFilter, setUserListFilter] = useState<'registered' | 'active' | 'guests'>('registered');
+  const [userSortBy, setUserSortBy] = useState<'active_first' | 'most_sms' | 'newest' | 'coins_desc'>('active_first');
+  const [userViewMode, setUserViewMode] = useState<'compact' | 'cards'>('compact');
+  const [visibleAdminUsers, setVisibleAdminUsers] = useState(50);
+  const [visibleAdminGuests, setVisibleAdminGuests] = useState(50);
+  const [visibleActiveLimit, setVisibleActiveLimit] = useState(60);
   const [visibleAdminPhotos, setVisibleAdminPhotos] = useState(25);
   const [visibleAdminVideos, setVisibleAdminVideos] = useState(25);
   const [visibleAdminPrivate, setVisibleAdminPrivate] = useState(24);
   const [presenceNow, setPresenceNow] = useState<number>(() => Date.now());
 
   React.useEffect(() => {
-    if (!isAdminUnlocked || activeSection !== 'users') return;
+    setPresenceNow(Date.now());
+  }, [registeredUsers, guestVisitors]);
+
+  React.useEffect(() => {
+    if (!isAdminUnlocked || (activeSection !== 'users' && activeSection !== 'overview')) return;
     setPresenceNow(Date.now());
     const timer = window.setInterval(() => {
       setPresenceNow(Date.now());
@@ -241,8 +320,138 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const isUserCurrentlyActive = (u: UserAccount): boolean => {
     if (u.isActive !== true) return false;
     if (typeof u.lastActiveAtMs !== 'number' || u.lastActiveAtMs <= 0) return false;
-    return presenceNow - u.lastActiveAtMs <= 2.5 * 60 * 1000;
+    return presenceNow - u.lastActiveAtMs <= 3.5 * 60 * 1000;
   };
+
+  const isGuestCurrentlyActive = (g: GuestVisitor): boolean => {
+    if (g.isActive !== true) return false;
+    if (typeof g.lastActiveAtMs !== 'number' || g.lastActiveAtMs <= 0) return false;
+    return presenceNow - g.lastActiveAtMs <= 3.5 * 60 * 1000;
+  };
+
+  const activeRegisteredUsers = useMemo(
+    () => registeredUsers.filter((u) => u.isActive === true && typeof u.lastActiveAtMs === 'number' && u.lastActiveAtMs > 0 && presenceNow - u.lastActiveAtMs <= 3.5 * 60 * 1000),
+    [registeredUsers, presenceNow]
+  );
+  const activeGuestVisitors = useMemo(
+    () => guestVisitors.filter((g) => g.isActive === true && typeof g.lastActiveAtMs === 'number' && g.lastActiveAtMs > 0 && presenceNow - g.lastActiveAtMs <= 3.5 * 60 * 1000),
+    [guestVisitors, presenceNow]
+  );
+  const totalActiveOnline = activeRegisteredUsers.length + activeGuestVisitors.length;
+
+  // Per-user real SMS/chat counts computed from live Smart Chat messages
+  const { userSmsStatsMap, totalUserSmsCount } = useMemo(() => {
+    const map = new Map<
+      string,
+      { sentByUser: number; unread: number; total: number; lastAtMs: number; lastText: string }
+    >();
+    let totalUserSms = 0;
+
+    for (const m of smartChatMessages) {
+      if (!m.roomId || !m.roomId.startsWith('dm-')) continue;
+      const uid = m.roomId.replace(/^dm-/, '');
+      const prev = map.get(uid) || { sentByUser: 0, unread: 0, total: 0, lastAtMs: 0, lastText: '' };
+      prev.total += 1;
+      if (m.senderRole !== 'admin') {
+        prev.sentByUser += 1;
+        totalUserSms += 1;
+        if (m.readByAdmin !== true) {
+          prev.unread += 1;
+        }
+      }
+      if ((m.createdAtMs || 0) >= prev.lastAtMs) {
+        prev.lastAtMs = m.createdAtMs || 0;
+        prev.lastText = m.text || (m.imageUrl ? '📷 Photo' : '');
+      }
+      map.set(uid, prev);
+    }
+
+    return { userSmsStatsMap: map, totalUserSmsCount: totalUserSms };
+  }, [smartChatMessages]);
+
+  const openChatForUser = (user: UserAccount) => {
+    soundFX.playPop();
+    const target = {
+      roomId: `dm-${user.id}`,
+      displayName: user.name || 'SUZIKA User',
+      avatarUrl: user.avatarUrl || '',
+      avatarText: user.avatarText || user.name?.charAt(0).toUpperCase() || 'U',
+      phone: user.phone || '',
+    };
+    if (onOpenChatWithUser) {
+      onOpenChatWithUser(target);
+    } else {
+      onOpenSmartChat?.();
+    }
+  };
+
+  const openChatForGuest = (guest: GuestVisitor, label: string) => {
+    soundFX.playPop();
+    const target = {
+      roomId: `dm-${guest.id}`,
+      displayName: label,
+      avatarText: 'G',
+    };
+    if (onOpenChatWithUser) {
+      onOpenChatWithUser(target);
+    } else {
+      onOpenSmartChat?.();
+    }
+  };
+
+  const sortedFilteredUsers = useMemo(() => {
+    const q = userSearchQuery.trim().toLowerCase();
+    const list = q
+      ? registeredUsers.filter(
+          (u) =>
+            (u.name || '').toLowerCase().includes(q) ||
+            (u.phone || '').toLowerCase().includes(q) ||
+            (u.id || '').toLowerCase().includes(q)
+        )
+      : [...registeredUsers];
+
+    list.sort((a, b) => {
+      if (userSortBy === 'most_sms') {
+        const aUnread = userSmsStatsMap.get(a.id)?.unread || 0;
+        const bUnread = userSmsStatsMap.get(b.id)?.unread || 0;
+        if (aUnread !== bUnread) return bUnread - aUnread;
+        const aSms = userSmsStatsMap.get(a.id)?.sentByUser || 0;
+        const bSms = userSmsStatsMap.get(b.id)?.sentByUser || 0;
+        if (aSms !== bSms) return bSms - aSms;
+      }
+      if (userSortBy === 'coins_desc') {
+        const diff = (Number(b.coins) || 0) - (Number(a.coins) || 0);
+        if (diff !== 0) return diff;
+      }
+      if (userSortBy === 'active_first') {
+        const aAct = isUserCurrentlyActive(a) ? 1 : 0;
+        const bAct = isUserCurrentlyActive(b) ? 1 : 0;
+        if (aAct !== bAct) return bAct - aAct;
+      }
+      return (b.createdAtMs || 0) - (a.createdAtMs || 0);
+    });
+    return list;
+  }, [registeredUsers, userSearchQuery, userSortBy, presenceNow, userSmsStatsMap]);
+
+  const sortedFilteredGuests = useMemo(() => {
+    const q = userSearchQuery.trim().toLowerCase();
+    const list = q
+      ? guestVisitors.filter(
+          (g) =>
+            (g.device || '').toLowerCase().includes(q) ||
+            (g.currentTab || '').toLowerCase().includes(q) ||
+            (g.id || '').toLowerCase().includes(q)
+        )
+      : [...guestVisitors];
+
+    list.sort((a, b) => {
+      const aAct = isGuestCurrentlyActive(a) ? 1 : 0;
+      const bAct = isGuestCurrentlyActive(b) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return (b.lastActiveAtMs || 0) - (a.lastActiveAtMs || 0);
+    });
+    return list;
+  }, [guestVisitors, userSearchQuery, presenceNow]);
 
   // Private VIP Video & Coin Management States
   const [privateTitle, setPrivateTitle] = useState('');
@@ -255,6 +464,21 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [paymentNumbersSaved, setPaymentNumbersSaved] = useState(false);
   const [selectedPromoteVideoIds, setSelectedPromoteVideoIds] = useState<string[]>([]);
   const [rechargeScreenshotPreview, setRechargeScreenshotPreview] = useState<string | null>(null);
+  const [privateFreePreviewDraft, setPrivateFreePreviewDraft] = useState<string>('default');
+  const [freePreviewSavedNotice, setFreePreviewSavedNotice] = useState<string | null>(null);
+  const [isApplyingAllPreview, setIsApplyingAllPreview] = useState(false);
+  const [selectedPrivateVideoIds, setSelectedPrivateVideoIds] = useState<string[]>([]);
+  const [serialFromInput, setSerialFromInput] = useState<string>('1');
+  const [serialToInput, setSerialToInput] = useState<string>('10');
+  const [serialBatchSeconds, setSerialBatchSeconds] = useState<string>('0');
+  const [serialBatchCoins, setSerialBatchCoins] = useState<string>('');
+  const [isApplyingSerialBatch, setIsApplyingSerialBatch] = useState(false);
+  const [serialBatchNotice, setSerialBatchNotice] = useState<string | null>(null);
+  const [showPrivatePaymentSettings, setShowPrivatePaymentSettings] = useState(false);
+  const [customNumDrafts, setCustomNumDrafts] = useState<Record<string, string>>({});
+  const [numReqFeedback, setNumReqFeedback] = useState<{ id: string; text: string; isError?: boolean } | null>(null);
+  const [showPrivateUploadForm, setShowPrivateUploadForm] = useState<boolean>(() => privateVideos.length === 0);
+  const [showPromotePublicForm, setShowPromotePublicForm] = useState(false);
 
   const isAllGalleriesSelected = selectedPrivateGalleries.length === PRIVATE_GALLERIES.length;
   const toggleAllPrivateGalleries = () => {
@@ -282,12 +506,16 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   }, [initialSection]);
 
   const pendingRechargeCount = coinRechargeRequests.filter((r) => r.status === 'pending').length;
+  const pendingNumberRequestCount = paymentNumberRequests.filter((r) => r.status === 'pending').length;
+  const totalPrivatePendingCount = pendingRechargeCount + pendingNumberRequestCount;
 
   // Editing photo modal state
   const [editingPhoto, setEditingPhoto] = useState<PhotoItem | null>(null);
 
   // Editing video modal state
   const [editingVideo, setEditingVideo] = useState<VideoItem | null>(null);
+  const [editingPrivateVideo, setEditingPrivateVideo] = useState<PrivateVideoItem | null>(null);
+  const [isReplacingPrivateVideoFile, setIsReplacingPrivateVideoFile] = useState(false);
 
   // Comment reply state
   const [replyingCommentId, setReplyingCommentId] = useState<string | null>(null);
@@ -310,6 +538,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [copiedApkLink, setCopiedApkLink] = useState(false);
   const apkFileInputRef = React.useRef<HTMLInputElement>(null);
   const linkPreviewFileInputRef = React.useRef<HTMLInputElement>(null);
+  const officialChatAvatarInputRef = React.useRef<HTMLInputElement>(null);
+  const [isProcessingChatAvatar, setIsProcessingChatAvatar] = useState(false);
+  const [chatAiSavedNotice, setChatAiSavedNotice] = useState(false);
   const [isFittingLinkPreview, setIsFittingLinkPreview] = useState(false);
   const [linkPreviewNotice, setLinkPreviewNotice] = useState<string | null>(null);
   const PREVIEW_LINKS_STORAGE_KEY = 'zuzika_preview_links_v1';
@@ -414,9 +645,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     };
   }, [isAdminUnlocked, activeSection, persistPreviewLinksLocal]);
 
-  // Sync tempBanner whenever bannerConfig loads/updates from Firestore
+  // Sync tempBanner ONLY when bannerConfig actually advances from Firestore/server (prevents wiping unsaved typing)
+  const lastBannerUpdatedAtRef = React.useRef<number>(Number(bannerConfig?.updatedAtMs || 0));
   React.useEffect(() => {
-    setTempBanner(bannerConfig);
+    const incomingTs = Number(bannerConfig?.updatedAtMs || 0);
+    if (incomingTs > lastBannerUpdatedAtRef.current || lastBannerUpdatedAtRef.current === 0) {
+      lastBannerUpdatedAtRef.current = incomingTs;
+      setTempBanner(bannerConfig);
+    }
   }, [bannerConfig]);
 
   // Live check whether configured local APK file exists on server disk
@@ -447,13 +683,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.apk')) {
-      setApkUploadNotice('শুধুমাত্র .apk ফাইল নির্বাচন করুন।');
+      setApkUploadNotice('Please select a valid .apk file only.');
       return;
     }
 
     try {
       setIsUploadingApk(true);
-      setApkUploadNotice('APK ফাইল স্থায়ীভাবে ক্লাউড সার্ভারে আপলোড হচ্ছে... অনুগ্রহ করে অপেক্ষা করুন।');
+      setApkUploadNotice('Uploading APK file permanently to cloud server... Please wait.');
 
       let finalApkUrl = '';
 
@@ -493,12 +729,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       setTempBanner(updatedConfig);
       onUpdateBannerConfig(updatedConfig);
       soundFX.playSuccess();
-      setApkUploadNotice(`✓ APK ফাইল স্থায়ীভাবে সেভ সম্পন্ন! (${(file.size / (1024 * 1024)).toFixed(2)} MB)`);
+      setApkUploadNotice(`✓ APK file permanently saved! (${(file.size / (1024 * 1024)).toFixed(2)} MB)`);
     } catch (err: any) {
       console.error('APK upload error:', err);
       setApkUploadNotice(
         err?.message ||
-          'APK ফাইল আপলোড করা যায়নি। চাইলে Google Drive / GitHub Direct APK লিংক নিচে পেস্ট করতে পারেন।'
+          'Failed to upload APK file. You can paste a direct Google Drive / GitHub APK link below instead.'
       );
     } finally {
       setIsUploadingApk(false);
@@ -612,7 +848,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   ): Promise<LinkPreviewVariant> => {
     const now = Date.now();
     const id = `p-${now.toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-    const resolvedImageUrl = (imageUrl || '').trim() || '/link-preview-v4.jpg';
+    const resolvedImageUrl = (imageUrl || '').trim() || '/link-preview-v5.jpg';
     const resolvedTitle =
       (titleStr || '').trim() || 'SUZIKA Call Pic – HD Photo Gallery & Video Reels';
     const resolvedDesc =
@@ -684,7 +920,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     const url = buildPreviewVariantUrl(variant.id, tempBanner.customShareUrl);
     await copyToClipboard(url);
     setCopiedVariantLinkId(variant.id);
-    setLinkPreviewNotice(`✓ নতুন লিংক কপি হয়েছে: ${url}`);
+    setLinkPreviewNotice(`✓ New link copied: ${url}`);
     window.setTimeout(() => {
       setCopiedVariantLinkId((cur) => (cur === variant.id ? null : cur));
     }, 2200);
@@ -695,7 +931,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     if (!file) return;
     try {
       setIsFittingLinkPreview(true);
-      setLinkPreviewNotice('ছবিটি ১২০০×৬৩০ Fit Preview সাইজে সাজিয়ে নতুন লিংক তৈরি হচ্ছে...');
+      setLinkPreviewNotice('Fitting image to 1200×630 preview size and creating a new link...');
       const fittedDataUrl = await fitImageForLinkPreview(file);
       const updatedConfig: AppBannerConfig = {
         ...tempBanner,
@@ -712,9 +948,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       const uniqueUrl = buildPreviewVariantUrl(created.id, updatedConfig.customShareUrl);
       await copyToClipboard(uniqueUrl).catch(() => {});
       soundFX.playSuccess();
-      setLinkPreviewNotice(`✓ নতুন ছবি দিয়ে ইউনিক লিংক তৈরি ও কপি হয়েছে: ${uniqueUrl}`);
+      setLinkPreviewNotice(`✓ Unique link created with new image & copied: ${uniqueUrl}`);
     } catch (err: any) {
-      setLinkPreviewNotice(err?.message || 'ছবিটি প্রসেস করা যায়নি। অন্য ছবি চেষ্টা করুন।');
+      setLinkPreviewNotice(err?.message || 'Could not process image. Please try another photo.');
     } finally {
       setIsFittingLinkPreview(false);
       if (linkPreviewFileInputRef.current) linkPreviewFileInputRef.current.value = '';
@@ -725,7 +961,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     if (!photoUrl) return;
     try {
       setIsFittingLinkPreview(true);
-      setLinkPreviewNotice('গ্যালারির ছবিটি ১২০০×৬৩০ Fit Preview করে নতুন লিংক তৈরি হচ্ছে...');
+      setLinkPreviewNotice('Fitting gallery photo to 1200×630 preview and generating new link...');
       let resolvedUrl = photoUrl;
       try {
         resolvedUrl = await fitImageForLinkPreview(photoUrl);
@@ -747,7 +983,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       const uniqueUrl = buildPreviewVariantUrl(created.id, updatedConfig.customShareUrl);
       await copyToClipboard(uniqueUrl).catch(() => {});
       soundFX.playSuccess();
-      setLinkPreviewNotice(`✓ গ্যালারির ছবি দিয়ে নতুন ইউনিক লিংক তৈরি ও কপি হয়েছে: ${uniqueUrl}`);
+      setLinkPreviewNotice(`✓ Unique link created from gallery photo & copied: ${uniqueUrl}`);
     } finally {
       setIsFittingLinkPreview(false);
     }
@@ -765,7 +1001,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     };
     setTempBanner(updatedConfig);
     onUpdateBannerConfig(updatedConfig);
-    setLinkPreviewNotice('✓ ডিফল্ট ফিট প্রিভিউ ছবিতে (ফটো #04) রিসেট করা হয়েছে।');
+    setLinkPreviewNotice('✓ Reset to default fit preview image (Photo #04).');
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -803,7 +1039,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             Admin Access Required
           </h2>
           <p className="text-xs text-[#9da4b8] mt-1 mb-5">
-            এই অংশটি শুধুমাত্র অ্যাডমিনের জন্য সুরক্ষিত। ফটো, ভিডিও ও অ্যাপ সেটিংস নিয়ন্ত্রণ করতে পাসকোড দিন।
+            This area is protected for administrators only. Enter your passcode to manage photos, videos, and app settings.
           </p>
 
           <form onSubmit={(e) => handleUnlockAdmin(e)} className="space-y-4">
@@ -840,7 +1076,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               type="submit"
               className="w-full py-3.5 rounded-2xl bg-gradient-to-r from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] text-white font-bold text-sm shadow-lg shadow-[#ff35bb]/20 hover:opacity-95 active:scale-95 transition-all"
             >
-              ড্যাশবোর্ড আনলক করুন
+              Unlock Dashboard
             </button>
 
             {onNavigateTab && (
@@ -852,7 +1088,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 }}
                 className="w-full py-2 text-xs font-semibold text-[#9da4b8] hover:text-white transition-colors"
               >
-                ← সাধারণ গ্যালারিতে ফিরে যান
+                ← Back to Public Gallery
               </button>
             )}
           </form>
@@ -879,23 +1115,109 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </span>
               <span className="px-2.5 py-0.5 rounded-full bg-[#00d2ff]/15 text-[#00d2ff] text-[10px] font-bold border border-[#00d2ff]/30 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-[#00d2ff] animate-pulse" />
-                Live Sync Active (সব ইউজারের কাছে অটো আপডেট)
+                Live Sync Active (Auto-updates all users)
               </span>
             </div>
             <p className="text-xs text-[#d5cce7]">
-              এখান থেকে যা আপডেট, ডিলিট বা সেভ করবেন তা সাথে সাথে সকল ইউজারের অ্যাপে পৌঁছে যাবে।
+              Everything you update, delete, or save here syncs immediately to all users&apos; apps.
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {typeof window !== 'undefined' && window.location.hostname.includes('ais-pre-') && (
+            <a
+              href="https://ais-dev-xxnlcelsjsskkuifh3xj2g-772740332293.asia-northeast1.run.app/?tab=admin"
+              title="Open the latest live-updated Admin Panel"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/50 text-xs font-extrabold transition-all active:scale-95"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Go to Live Admin</span>
+            </a>
+          )}
+
+          <button
+            type="button"
+            onClick={async () => {
+              soundFX.playPop();
+              const liveOrigin = window.location.hostname.includes('ais-pre-')
+                ? 'https://ais-dev-xxnlcelsjsskkuifh3xj2g-772740332293.asia-northeast1.run.app'
+                : window.location.origin;
+              const pcUrl = `${liveOrigin}/?tab=admin`;
+              await copyToClipboard(pcUrl);
+              setCopiedPcLink(true);
+              setTimeout(() => setCopiedPcLink(false), 2200);
+            }}
+            title="Copy live Admin Panel link for PC"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#151a2d] hover:bg-[#1e2642] text-[#00d2ff] border border-[#00d2ff]/35 text-xs font-bold transition-all active:scale-95"
+          >
+            {copiedPcLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Monitor className="w-3.5 h-3.5" />}
+            <span>{copiedPcLink ? 'PC Link Copied' : 'PC Admin Link'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={async () => {
+              soundFX.playPop();
+              try {
+                [
+                  'zuzika_banner_config_v1',
+                  'zuzika_photos_v4',
+                  'zuzika_videos_v4',
+                  'zuzika_private_videos_v1',
+                ].forEach((k) => {
+                  try {
+                    localStorage.removeItem(k);
+                  } catch {}
+                });
+                if ('serviceWorker' in navigator) {
+                  const regs = await navigator.serviceWorker.getRegistrations();
+                  await Promise.all(regs.map((r) => r.unregister()));
+                }
+                if ('caches' in window) {
+                  const keys = await caches.keys();
+                  await Promise.all(keys.map((k) => caches.delete(k)));
+                }
+              } catch {}
+              const url = new URL(window.location.href);
+              url.searchParams.set('tab', 'admin');
+              url.searchParams.set('_u', String(Date.now()));
+              window.location.replace(url.toString());
+            }}
+            title="Clear old cache and reload latest Admin updates"
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/35 text-xs font-bold transition-all active:scale-95"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Reload Updates</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              soundFX.playPop();
+              const nextEnabled = tempBanner.suzikaAiAutoReplyEnabled === false;
+              const updated = { ...tempBanner, suzikaAiAutoReplyEnabled: nextEnabled };
+              setTempBanner(updated);
+              onUpdateBannerConfig(updated);
+            }}
+            title="Enable or disable AI auto-reply in chat"
+            className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all shadow-md active:scale-95 ${
+              tempBanner.suzikaAiAutoReplyEnabled !== false
+                ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-400/50'
+                : 'bg-[#151a2d] hover:bg-[#1f2642] text-[#9da4b8] border-[#2d3554]'
+            }`}
+          >
+            <Bot className={`w-4 h-4 ${tempBanner.suzikaAiAutoReplyEnabled !== false ? 'text-emerald-400' : 'text-slate-400'}`} />
+            <span>{tempBanner.suzikaAiAutoReplyEnabled !== false ? 'AI Mode: ON' : 'AI Mode: OFF'}</span>
+          </button>
+
           <button
             onClick={handleFullExitAdmin}
-            title="অ্যাডমিন কন্ট্রোল সেন্টার থেকে বের হয়ে সাধারণ ভিজিটর মোডে ফিরে যান"
+            title="Exit Admin Control Center and return to regular visitor mode"
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/40 text-xs font-bold transition-all shadow-md active:scale-95"
           >
             <LogOut className="w-3.5 h-3.5 text-red-400" />
-            <span>লগআউট / বের হন (Exit)</span>
+            <span>Logout / Exit</span>
           </button>
 
           <button
@@ -906,7 +1228,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#ff35bb]/20 hover:bg-[#ff35bb]/35 text-[#ff8ce4] border border-[#ff35bb]/40 text-xs font-bold shadow-md active:scale-95 transition-all"
           >
             <Flame className="w-4 h-4 text-[#ff35bb]" />
-            <span>+ Private VIP আপলোড</span>
+            <span>+ Private VIP Upload</span>
           </button>
 
           <button
@@ -926,17 +1248,23 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       <div className="flex gap-1.5 overflow-x-auto pb-1 no-scrollbar">
         {[
           { id: 'overview', label: 'Overview', icon: <Sliders className="w-3.5 h-3.5" /> },
-          { id: 'users', label: `নিবন্ধিত ইউজার (${registeredUsers.length})`, icon: <Users className="w-3.5 h-3.5 text-emerald-400" /> },
+          {
+            id: 'users',
+            label: `Users & Visitors (${registeredUsers.length + guestVisitors.length})${totalActiveOnline > 0 ? ` · ${totalActiveOnline} Active` : ''}`,
+            icon: <Users className="w-3.5 h-3.5 text-emerald-400" />,
+          },
           { id: 'photos', label: `Photos (${photos.length})`, icon: <LayoutGrid className="w-3.5 h-3.5" /> },
           { id: 'videos', label: `Videos (${videos.length})`, icon: <Film className="w-3.5 h-3.5" /> },
           {
             id: 'private',
-            label: `Private VIP (${privateVideos.length})${pendingRechargeCount > 0 ? ` · ${pendingRechargeCount} Pending` : ''}`,
+            label: `Private VIP (${privateVideos.length})${totalPrivatePendingCount > 0 ? ` · ${totalPrivatePendingCount} Pending` : ''}`,
             icon: <Flame className="w-3.5 h-3.5 text-[#ff35bb]" />,
           },
           { id: 'comments', label: `Comments (${comments.length})`, icon: <MessageSquare className="w-3.5 h-3.5" /> },
           { id: 'inbox', label: `Inbox (${adminMessages.length})`, icon: <Mail className="w-3.5 h-3.5" /> },
-          { id: 'ads', label: 'AdMob & রিয়াল অ্যাড', icon: <Sparkles className="w-3.5 h-3.5 text-amber-300" /> },
+          { id: 'ads', label: 'AdMob & Real Ads', icon: <Sparkles className="w-3.5 h-3.5 text-amber-300" /> },
+          { id: 'telegram', label: `Telegram Links (${(tempBanner.telegramLinks || []).length})`, icon: <Send className="w-3.5 h-3.5 text-[#00d2ff]" /> },
+          { id: 'featured_link', label: 'Featured App Link', icon: <ExternalLink className="w-3.5 h-3.5 text-[#ff35bb]" /> },
           { id: 'banners', label: 'Banners & Text', icon: <Sparkles className="w-3.5 h-3.5" /> },
           { id: 'backup', label: 'Backup & Restore', icon: <Download className="w-3.5 h-3.5" /> },
         ].map((item) => {
@@ -1017,11 +1345,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
                 <div>
                   <h3 className="font-bold text-sm text-white flex items-center gap-1.5">
-                    <span>App Storage & Quota (অ্যাপের স্টোরেজ ও কত জিবি স্পেস)</span>
+                    <span>App Storage & Quota</span>
                     <span className="px-2 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">100% Free Plan</span>
                   </h3>
                   <p className="text-[11px] text-[#9da4b8]">
-                    আপনার অ্যাপের ক্লাউড ও মেমোরি ধারণক্ষমতার বিস্তারিত হিসাব
+                    Detailed breakdown of your app&apos;s cloud and browser storage capacity
                   </p>
                 </div>
               </div>
@@ -1041,7 +1369,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   <span className="font-mono text-emerald-400">1 GB (1,024 MB)</span>
                 </div>
                 <p className="text-[10px] text-[#9da4b8] leading-tight">
-                  লাইভ ডাটাবেজ যাতে প্রায় ৫০,০০০ ছবির ডাটা ও কমেন্ট রাখা যায়। দৈনিক ৫০,০০০ রিড সম্পূর্ণ ফ্রি।
+                  Live database capable of storing up to ~50,000 photo records and comments. Includes 50,000 free daily reads.
                 </p>
               </div>
 
@@ -1055,7 +1383,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   <span className="font-mono text-emerald-400">10 GB - 50 GB+</span>
                 </div>
                 <p className="text-[10px] text-[#9da4b8] leading-tight">
-                  মোবাইল ও কম্পিউটারের ব্রাউজার মেমোরিতে অফলাইন ভিডিও ও ফাইল সেভ করার বিশাল জায়গা।
+                  High-capacity browser storage on mobile and desktop for offline video and media caching.
                 </p>
               </div>
 
@@ -1066,10 +1394,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     <Globe className="w-3.5 h-3.5 text-[#8b4dff]" />
                     <span>Stream URLs / YouTube</span>
                   </span>
-                  <span className="font-mono text-emerald-400">আনলিমিটেড (0 MB)</span>
+                  <span className="font-mono text-emerald-400">Unlimited (0 MB)</span>
                 </div>
                 <p className="text-[10px] text-[#9da4b8] leading-tight">
-                  YouTube বা ক্লাউড MP4 ভিডিও লিংক দিলে ডাটাবেজের কোনো জায়গা খরচ হয় না।
+                  Linking YouTube or external cloud MP4 URLs consumes zero database storage quota.
                 </p>
               </div>
             </div>
@@ -1087,7 +1415,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <Flame className="w-5 h-5 text-[#ff35bb] mb-2" />
               <h3 className="font-bold text-sm text-white">Private VIP (18+) &amp; Coins</h3>
               <p className="text-xs text-[#d5cce7] mt-1">
-                All Select করে Private Gallery-তে ভিডিও আপলোড করুন ও bKash/Nagad/Rocket কয়েন নিয়ন্ত্রণ করুন।
+                Batch upload videos to Private Galleries and manage bKash/Nagad/Rocket coin payments.
               </p>
             </button>
 
@@ -1136,197 +1464,908 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         </div>
       )}
 
-      {/* SECTION: REGISTERED USERS MANAGER */}
+      {/* SECTION: REGISTERED USERS & GUEST VISITORS MANAGER (2k-5k+ Scale Console) */}
       {activeSection === 'users' && (
         <div className="space-y-4 animate-in fade-in">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-[#252a3d]">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-display font-bold text-base text-white">
-                  নিবন্ধিত ইউজার তালিকা ({registeredUsers.length} জন)
-                </h2>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-bold border border-emerald-500/35 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>Active: {registeredUsers.filter(isUserCurrentlyActive).length} জন</span>
-                </span>
+          {/* 4-Card Live KPI Summary Row */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-3.5 rounded-2xl bg-gradient-to-br from-[#161b2f] to-[#0f1323] border border-[#2a3352] shadow-md">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#9da4b8]">Registered Users</span>
+                <Users className="w-4 h-4 text-[#ff35bb]" />
               </div>
-              <p className="text-xs text-[#9da4b8] mt-0.5">
-                নতুন অ্যাকাউন্ট খোলা ইউজার সবার উপরে থাকবে। যে ইউজার এখন অ্যাপ ব্যবহার করছে শুধু তার Active চিহ্ন থাকবে, অ্যাপে না থাকলে Offline দেখাবে।
-              </p>
+              <div className="font-display font-black text-2xl text-white mt-1 font-mono-numbers">
+                {registeredUsers.length.toLocaleString()}
+              </div>
+              <div className="text-[10px] text-[#9da4b8] mt-0.5">2K–5K+ Users Supported</div>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="p-3.5 rounded-2xl bg-gradient-to-br from-[#0f2421] to-[#0d161b] border border-emerald-500/35 shadow-md">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-emerald-300">Active Online Now</span>
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+              </div>
+              <div className="font-display font-black text-2xl text-emerald-300 mt-1 font-mono-numbers">
+                {totalActiveOnline.toLocaleString()}
+              </div>
+              <div className="text-[10px] text-emerald-200/80 mt-0.5">
+                Users {activeRegisteredUsers.length} · Visitors {activeGuestVisitors.length}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-gradient-to-br from-[#101e33] to-[#0d1323] border border-[#00d2ff]/35 shadow-md">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#00d2ff]">Guest Visitors (No Account)</span>
+                <Globe className="w-4 h-4 text-[#00d2ff]" />
+              </div>
+              <div className="font-display font-black text-2xl text-white mt-1 font-mono-numbers">
+                {guestVisitors.length.toLocaleString()}
+              </div>
+              <div className="text-[10px] text-[#9da4b8] mt-0.5">Live Device Tracking</div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                soundFX.playPop();
+                onOpenSmartChat?.();
+              }}
+              className="p-3.5 rounded-2xl bg-gradient-to-br from-[#23102b] to-[#111527] border border-[#ff35bb]/40 hover:border-[#ff35bb]/75 shadow-md text-left transition-all cursor-pointer"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold text-[#ff8ce4]">User SMS & Chat</span>
+                <MessageSquare className="w-4 h-4 text-[#ff35bb]" />
+              </div>
+              <div className="font-display font-black text-2xl text-white mt-1 font-mono-numbers flex items-center gap-2">
+                <span>{totalUserSmsCount.toLocaleString()}</span>
+                {smartChatUnreadCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#ff2a5f] text-white text-[10px] font-bold">
+                    {smartChatUnreadCount} New
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] text-[#9da4b8] mt-0.5">
+                Click any user to open direct live chat
+              </div>
+            </button>
+          </div>
+
+          {/* Search, Sort & View Controls Bar */}
+          <div className="p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            {/* Sub-Tabs: Registered / Active Now / Guest Visitors */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  setUserListFilter('registered');
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                  userListFilter === 'registered'
+                    ? 'bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white border-transparent shadow-md'
+                    : 'bg-[#0b0e18] text-[#9da4b8] hover:text-white border-[#252a3d]'
+                }`}
+              >
+                Registered ({registeredUsers.length.toLocaleString()})
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  setUserListFilter('active');
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all ${
+                  userListFilter === 'active'
+                    ? 'bg-emerald-500 text-black border-emerald-400 shadow-md'
+                    : 'bg-[#0b0e18] text-emerald-300 hover:bg-emerald-500/15 border-emerald-500/35'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${userListFilter === 'active' ? 'bg-black' : 'bg-emerald-400 animate-pulse'}`} />
+                <span>All Active ({totalActiveOnline})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  setUserListFilter('guests');
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all ${
+                  userListFilter === 'guests'
+                    ? 'bg-gradient-to-r from-[#00d2ff] to-[#8b4dff] text-white border-transparent shadow-md'
+                    : 'bg-[#0b0e18] text-[#00d2ff] hover:bg-[#00d2ff]/10 border-[#00d2ff]/35'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5" />
+                <span>Visitors ({guestVisitors.length.toLocaleString()})</span>
+              </button>
+            </div>
+
+            {/* Right Controls: Search + Sort + Compact/Card View Toggle */}
+            <div className="flex flex-wrap items-center gap-2">
               <input
                 type="text"
                 value={userSearchQuery}
-                onChange={(e) => setUserSearchQuery(e.target.value)}
-                placeholder="ইউজার নাম বা মোবাইল নম্বর দিয়ে খুঁজুন..."
-                className="bg-[#111522] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-1.5 text-xs text-white placeholder-[#9da4b8]/50 focus:outline-none w-56 sm:w-64"
+                onChange={(e) => {
+                  setUserSearchQuery(e.target.value);
+                  setVisibleAdminUsers(50);
+                  setVisibleAdminGuests(50);
+                  setVisibleActiveLimit(60);
+                }}
+                placeholder="Search name, phone or device..."
+                className="bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-1.5 text-xs text-white placeholder-[#9da4b8]/50 focus:outline-none w-48 sm:w-60"
               />
+
+              {userListFilter === 'registered' && (
+                <>
+                  <select
+                    value={userSortBy}
+                    onChange={(e) => setUserSortBy(e.target.value as any)}
+                    className="bg-[#0b0e18] border border-[#252a3d] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#00d2ff]"
+                  >
+                    <option value="active_first">Active First</option>
+                    <option value="most_sms">Most SMS First</option>
+                    <option value="newest">Newest Joined First</option>
+                    <option value="coins_desc">Highest Coins First</option>
+                  </select>
+
+                  <div className="flex items-center rounded-xl bg-[#0b0e18] border border-[#252a3d] p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setUserViewMode('compact')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                        userViewMode === 'compact'
+                          ? 'bg-[#1d2542] text-[#00d2ff]'
+                          : 'text-[#9da4b8] hover:text-white'
+                      }`}
+                    >
+                      List (Table)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUserViewMode('cards')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                        userViewMode === 'cards'
+                          ? 'bg-[#1d2542] text-[#ff35bb]'
+                          : 'text-[#9da4b8] hover:text-white'
+                      }`}
+                    >
+                      Cards
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
-          {registeredUsers.length === 0 ? (
-            <div className="p-8 rounded-3xl bg-[#111522] border border-[#252a3d] text-center space-y-2">
-              <Users className="w-10 h-10 text-[#9da4b8] mx-auto opacity-40" />
-              <h3 className="font-bold text-sm text-white">এখনো কোনো ইউজার একাউন্ট তৈরি করেননি</h3>
-              <p className="text-xs text-[#9da4b8] max-w-sm mx-auto">
-                ইউজাররা প্রোফাইলে গিয়ে নাম ও মোবাইল নাম্বার দিয়ে একাউন্ট খুললে তাদের তথ্য এখানে প্রদর্শিত হবে।
-              </p>
-            </div>
-          ) : (() => {
-            const sortedUsers = [...registeredUsers].sort(
-              (a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0)
-            );
-            const filteredUsers = sortedUsers.filter((u) => {
-              if (!userSearchQuery.trim()) return true;
-              const q = userSearchQuery.toLowerCase();
+          {/* VIEW 1: REGISTERED USERS (Compact Table or Grid Cards — optimized for 2k-5k users) */}
+          {userListFilter === 'registered' && (
+            sortedFilteredUsers.length === 0 ? (
+              <div className="p-8 rounded-3xl bg-[#111522] border border-[#252a3d] text-center space-y-2">
+                <Users className="w-10 h-10 text-[#9da4b8] mx-auto opacity-40" />
+                <h3 className="font-bold text-sm text-white">
+                  {userSearchQuery ? 'No matching users found' : 'No registered users yet'}
+                </h3>
+                <p className="text-xs text-[#9da4b8] max-w-sm mx-auto">
+                  When users create an account with their name and phone number on the Profile page, their details will appear here immediately.
+                </p>
+              </div>
+            ) : (() => {
+              const displayedUsers = sortedFilteredUsers.slice(0, visibleAdminUsers);
               return (
-                (u.name || '').toLowerCase().includes(q) ||
-                (u.phone || '').toLowerCase().includes(q)
-              );
-            });
-            const displayedUsers = filteredUsers.slice(0, visibleAdminUsers);
-            return (
-            <div className="space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {displayedUsers.map((u) => {
-                  const isUserActive = isUserCurrentlyActive(u);
-                  const exactJoined = u.createdAtMs && u.createdAtMs > 0
-                    ? formatExactDateTime(u.createdAtMs)
-                    : (u.joinedDate && !/just now|recent/i.test(u.joinedDate) ? u.joinedDate : 'তারিখ অজানা');
-                  const activeText = formatActiveTime(u.lastActiveAtMs || u.createdAtMs);
-                  return (
-                  <div
-                    key={u.id}
-                    className={`p-4 rounded-2xl bg-[#111522] border transition-all space-y-3 relative overflow-hidden ${
-                      isUserActive ? 'border-emerald-500/35 hover:border-emerald-400/60' : 'border-[#252a3d] hover:border-[#ff35bb]/40'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="relative shrink-0">
-                          {u.avatarUrl ? (
-                            <img
-                              src={u.avatarUrl}
-                              alt={u.name}
-                              loading="lazy"
-                              decoding="async"
-                              className="w-11 h-11 rounded-full object-cover border border-[#ff35bb]"
-                            />
-                          ) : (
-                            <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] flex items-center justify-center text-white font-bold text-sm shadow-md">
-                              {u.avatarText || u.name?.charAt(0).toUpperCase() || 'U'}
-                            </div>
-                          )}
-                          {isUserActive && (
-                            <span
-                              title="এখন অ্যাপে সক্রিয়"
-                              className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#111522] bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <h4 className="font-bold text-sm text-white truncate">{u.name}</h4>
-                            {isUserActive ? (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold border bg-emerald-500/15 text-emerald-300 border-emerald-500/35">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                <span>Active</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold border bg-slate-800/70 text-slate-400 border-slate-700/60">
-                                Offline
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1 text-xs text-emerald-300 font-mono mt-0.5">
-                            <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
-                            <span>{u.phone}</span>
-                          </div>
-                        </div>
-                      </div>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between text-[11px] text-[#9da4b8] px-1">
+                  <span>
+                    Showing <strong className="text-white">{displayedUsers.length.toLocaleString()}</strong> / {sortedFilteredUsers.length.toLocaleString()} users
+                  </span>
+                  {visibleAdminUsers > 50 && (
+                    <button
+                      type="button"
+                      onClick={() => setVisibleAdminUsers(50)}
+                      className="text-[#00d2ff] hover:underline font-semibold"
+                    >
+                      Show Less (50)
+                    </button>
+                  )}
+                </div>
 
-                      {onDeleteRegisteredUser && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            soundFX.playPop();
-                            onDeleteRegisteredUser(u.id);
-                          }}
-                          className="p-1.5 rounded-lg text-red-400 hover:bg-red-500/20 transition-colors"
-                          title="সরাসরি ইউজার মুছুন"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="pt-2 border-t border-[#252a3d] flex flex-col gap-1 text-[11px] text-[#9da4b8]">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[#c7d2fe]">যোগদান: <strong className="text-white font-semibold">{exactJoined}</strong></span>
-                        <span className="text-[#ff35bb] font-bold shrink-0">
-                          ♥ {(u.likedPhotoIds || []).length} লাইক
-                        </span>
-                      </div>
-                      {(isUserActive || activeText) && (
-                        <div className={`text-[10px] flex items-center gap-1 ${isUserActive ? 'text-emerald-300' : 'text-[#9da4b8]'}`}>
-                          <Clock className={`w-3 h-3 shrink-0 ${isUserActive ? 'text-emerald-400' : 'text-slate-400'}`} />
-                          <span>
-                            {isUserActive
-                              ? 'এখন অ্যাপে সক্রিয় আছেন'
-                              : `সর্বশেষ সক্রিয়: ${activeText}`}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]">
-                      <span className="inline-flex items-center gap-1 font-bold text-amber-300">
-                        <Coins className="w-3.5 h-3.5 text-amber-400" />
-                        <span>{u.coins || 0} Coins</span>
-                      </span>
-                      {onGiftUserCoins && (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              soundFX.playSuccess();
-                              onGiftUserCoins(u.id, 50);
-                            }}
-                            className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 font-bold border border-amber-500/30 transition-colors"
-                          >
-                            +50
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              soundFX.playSuccess();
-                              onGiftUserCoins(u.id, 100);
-                            }}
-                            className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 font-bold border border-emerald-500/30 transition-colors"
-                          >
-                            +100
-                          </button>
-                        </div>
-                      )}
+                {userViewMode === 'compact' ? (
+                  <div className="rounded-2xl bg-[#111522] border border-[#252a3d] overflow-hidden shadow-xl">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-[#0b0e18] border-b border-[#252a3d] text-[11px] font-bold text-[#9da4b8] uppercase tracking-wider">
+                            <th className="py-2.5 px-3.5">#</th>
+                            <th className="py-2.5 px-3.5">User &amp; Phone</th>
+                            <th className="py-2.5 px-3.5">Status</th>
+                            <th className="py-2.5 px-3.5">SMS &amp; Chat</th>
+                            <th className="py-2.5 px-3.5 hidden lg:table-cell">Joined</th>
+                            <th className="py-2.5 px-3.5">Coins &amp; Gifts</th>
+                            <th className="py-2.5 px-3.5 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1d2336] text-xs">
+                          {displayedUsers.map((u, idx) => {
+                            const isUserActive = isUserCurrentlyActive(u);
+                            const exactJoined = u.createdAtMs && u.createdAtMs > 0
+                              ? formatExactDateTime(u.createdAtMs)
+                              : (u.joinedDate && !/just now|recent/i.test(u.joinedDate) ? u.joinedDate : 'Unknown');
+                            const activeText = formatActiveTime(u.lastActiveAtMs || u.createdAtMs);
+                            const smsStats = userSmsStatsMap.get(u.id);
+                            const smsCount = smsStats?.sentByUser || 0;
+                            const unreadSms = smsStats?.unread || 0;
+                            return (
+                              <tr
+                                key={u.id}
+                                onClick={() => openChatForUser(u)}
+                                className={`transition-colors hover:bg-[#1a2138] cursor-pointer ${
+                                  unreadSms > 0
+                                    ? 'bg-[#ff35bb]/[0.06]'
+                                    : isUserActive
+                                    ? 'bg-emerald-500/[0.04]'
+                                    : ''
+                                }`}
+                              >
+                                <td className="py-2.5 px-3.5 font-mono-numbers text-[11px] text-[#9da4b8]">
+                                  {idx + 1}
+                                </td>
+                                <td className="py-2.5 px-3.5">
+                                  <div className="flex items-center gap-2.5 min-w-[160px]">
+                                    <div className="relative shrink-0">
+                                      {u.avatarUrl ? (
+                                        <img
+                                          src={u.avatarUrl}
+                                          alt={u.name}
+                                          loading="lazy"
+                                          decoding="async"
+                                          onError={(e) => {
+                                            (e.currentTarget as HTMLImageElement).src = '/pwa-192x192.png';
+                                          }}
+                                          className="w-8 h-8 rounded-full object-cover border border-[#ff35bb]/70"
+                                        />
+                                      ) : (
+                                        <div className="w-8 h-8 rounded-full bg-gradient-to-tr from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] flex items-center justify-center text-white font-bold text-xs">
+                                          {u.avatarText || u.name?.charAt(0).toUpperCase() || 'U'}
+                                        </div>
+                                      )}
+                                      {isUserActive && (
+                                        <span className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-[#111522] bg-emerald-400" />
+                                      )}
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="font-bold text-white truncate max-w-[160px] flex items-center gap-1.5">
+                                        <span>{u.name}</span>
+                                        {unreadSms > 0 && (
+                                          <span className="w-2 h-2 rounded-full bg-[#ff35bb] animate-ping shrink-0" />
+                                        )}
+                                      </div>
+                                      <div className="text-[11px] text-emerald-300 font-mono">{u.phone}</div>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3.5 whitespace-nowrap">
+                                  {isUserActive ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                      <span>Active</span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-[11px] text-[#9da4b8]">
+                                      {activeText || 'Offline'}
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 px-3.5 whitespace-nowrap">
+                                  <div className="flex items-center gap-2">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-mono-numbers font-bold border ${
+                                        unreadSms > 0
+                                          ? 'bg-[#ff35bb]/20 text-[#ff9ce0] border-[#ff35bb]/50'
+                                          : smsCount > 0
+                                          ? 'bg-[#00d2ff]/15 text-[#7ce8ff] border-[#00d2ff]/35'
+                                          : 'bg-[#171d31] text-[#9da4b8] border-[#252a3d]'
+                                      }`}
+                                    >
+                                      <MessageSquare className="w-3 h-3" />
+                                      <span>{smsCount} SMS</span>
+                                      {unreadSms > 0 && (
+                                        <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-[#ff2a5f] text-white text-[9px]">
+                                          +{unreadSms} New
+                                        </span>
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        openChatForUser(u);
+                                      }}
+                                      className="px-2.5 py-1 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 text-white text-[10px] font-bold flex items-center gap-1 shadow-sm"
+                                      title="Open direct SMS / Chat"
+                                    >
+                                      <MessageSquare className="w-3 h-3" />
+                                      <span>Chat Now</span>
+                                    </button>
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3.5 hidden lg:table-cell text-[11px] text-[#c7d2fe] whitespace-nowrap">
+                                  {exactJoined}
+                                </td>
+                                <td
+                                  className="py-2.5 px-3.5 whitespace-nowrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="inline-flex items-center gap-1 font-bold text-amber-300 font-mono-numbers">
+                                      <Coins className="w-3.5 h-3.5 text-amber-400" />
+                                      <span>{u.coins || 0}</span>
+                                    </span>
+                                    {onGiftUserCoins && (
+                                      <div className="flex items-center gap-1 ml-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            soundFX.playSuccess();
+                                            onGiftUserCoins(u.id, 50);
+                                          }}
+                                          className="px-1.5 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 text-[10px] font-bold border border-amber-500/30"
+                                        >
+                                          +50
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            soundFX.playSuccess();
+                                            onGiftUserCoins(u.id, 100);
+                                          }}
+                                          className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 text-[10px] font-bold border border-emerald-500/30"
+                                        >
+                                          +100
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                                <td
+                                  className="py-2.5 px-3.5 text-right whitespace-nowrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {onDeleteRegisteredUser && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        soundFX.playPop();
+                                        onDeleteRegisteredUser(u.id);
+                                      }}
+                                      className="p-1.5 rounded-lg text-red-400 hover:bg-red-500/20 transition-colors"
+                                      title="Delete user"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
-                  );
-                })}
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {displayedUsers.map((u) => {
+                      const isUserActive = isUserCurrentlyActive(u);
+                      const exactJoined = u.createdAtMs && u.createdAtMs > 0
+                        ? formatExactDateTime(u.createdAtMs)
+                        : (u.joinedDate && !/just now|recent/i.test(u.joinedDate) ? u.joinedDate : 'Date Unknown');
+                      const activeText = formatActiveTime(u.lastActiveAtMs || u.createdAtMs);
+                      const smsStats = userSmsStatsMap.get(u.id);
+                      const smsCount = smsStats?.sentByUser || 0;
+                      const unreadSms = smsStats?.unread || 0;
+                      return (
+                      <div
+                        key={u.id}
+                        onClick={() => openChatForUser(u)}
+                        className={`p-4 rounded-2xl bg-[#111522] border transition-all space-y-3 relative overflow-hidden cursor-pointer ${
+                          unreadSms > 0
+                            ? 'border-[#ff35bb]/60 hover:border-[#ff35bb] shadow-lg shadow-[#ff35bb]/10'
+                            : isUserActive
+                            ? 'border-emerald-500/50 hover:border-emerald-400/75 shadow-lg shadow-emerald-500/5'
+                            : 'border-[#252a3d] hover:border-[#ff35bb]/40'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div className="relative shrink-0">
+                              {u.avatarUrl ? (
+                                <img
+                                  src={u.avatarUrl}
+                                  alt={u.name}
+                                  loading="lazy"
+                                  decoding="async"
+                                  onError={(e) => {
+                                    (e.currentTarget as HTMLImageElement).src = '/pwa-192x192.png';
+                                  }}
+                                  className="w-11 h-11 rounded-full object-cover border border-[#ff35bb]"
+                                />
+                              ) : (
+                                <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] flex items-center justify-center text-white font-bold text-sm shadow-md">
+                                  {u.avatarText || u.name?.charAt(0).toUpperCase() || 'U'}
+                                </div>
+                              )}
+                              {isUserActive && (
+                                <span
+                                  title="Currently active in app"
+                                  className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#111522] bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"
+                                />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <h4 className="font-bold text-sm text-white truncate">{u.name}</h4>
+                                {isUserActive ? (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold border bg-emerald-500/15 text-emerald-300 border-emerald-500/35">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                    <span>Active</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold border bg-slate-800/70 text-slate-400 border-slate-700/60">
+                                    Offline
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1 text-xs text-emerald-300 font-mono mt-0.5">
+                                <Phone className="w-3 h-3 text-emerald-400 shrink-0" />
+                                <span>{u.phone}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {onDeleteRegisteredUser && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                soundFX.playPop();
+                                onDeleteRegisteredUser(u.id);
+                              }}
+                              className="p-1.5 rounded-lg text-red-400 hover:bg-red-500/20 transition-colors"
+                              title="Delete user"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold font-mono-numbers border ${
+                              unreadSms > 0
+                                ? 'bg-[#ff35bb]/20 text-[#ff9ce0] border-[#ff35bb]/50'
+                                : smsCount > 0
+                                ? 'bg-[#00d2ff]/15 text-[#7ce8ff] border-[#00d2ff]/35'
+                                : 'bg-[#0c101d] text-[#9da4b8] border-[#252a3d]'
+                            }`}
+                          >
+                            <MessageSquare className="w-3 h-3" />
+                            <span>{smsCount} SMS Sent</span>
+                            {unreadSms > 0 && (
+                              <span className="px-1.5 rounded-full bg-[#ff2a5f] text-white text-[9px]">
+                                +{unreadSms} New
+                              </span>
+                            )}
+                          </span>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openChatForUser(u);
+                            }}
+                            className="px-3 py-1 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1 shadow-sm"
+                          >
+                            <MessageSquare className="w-3 h-3" />
+                            <span>SMS / Chat</span>
+                          </button>
+                        </div>
+
+                        <div className="pt-2 border-t border-[#252a3d] flex flex-col gap-1 text-[11px] text-[#9da4b8]">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[#c7d2fe]">Joined: <strong className="text-white font-semibold">{exactJoined}</strong></span>
+                            <span className="text-[#ff35bb] font-bold shrink-0">
+                              ♥ {(u.likedPhotoIds || []).length} Likes
+                            </span>
+                          </div>
+                          {(isUserActive || activeText) && (
+                            <div className={`text-[10px] flex items-center gap-1 ${isUserActive ? 'text-emerald-300' : 'text-[#9da4b8]'}`}>
+                              <Clock className={`w-3 h-3 shrink-0 ${isUserActive ? 'text-emerald-400' : 'text-slate-400'}`} />
+                              <span>
+                                {isUserActive
+                                  ? 'Active in app right now'
+                                  : `Last active: ${activeText}`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div
+                          className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span className="inline-flex items-center gap-1 font-bold text-amber-300">
+                            <Coins className="w-3.5 h-3.5 text-amber-400" />
+                            <span>{u.coins || 0} Coins</span>
+                          </span>
+                          {onGiftUserCoins && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  soundFX.playSuccess();
+                                  onGiftUserCoins(u.id, 50);
+                                }}
+                                className="px-2 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 font-bold border border-amber-500/30 transition-colors"
+                              >
+                                +50
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  soundFX.playSuccess();
+                                  onGiftUserCoins(u.id, 100);
+                                }}
+                                className="px-2 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 font-bold border border-emerald-500/30 transition-colors"
+                              >
+                                +100
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <AutoScrollSentinel
+                  hasMore={sortedFilteredUsers.length > visibleAdminUsers}
+                  onLoadMore={() => setVisibleAdminUsers((c) => Math.min(sortedFilteredUsers.length, c + 50))}
+                  label="Loading more users..."
+                  remainingCount={Math.max(0, sortedFilteredUsers.length - visibleAdminUsers)}
+                />
               </div>
-              {filteredUsers.length > visibleAdminUsers && (
-                <button
-                  type="button"
-                  onClick={() => setVisibleAdminUsers((c) => c + 30)}
-                  className="w-full py-2.5 rounded-2xl bg-[#161a2b] hover:bg-[#1f2540] border border-[#252a3d] text-xs font-bold text-[#00d2ff] transition-colors"
-                >
-                  আরও ইউজার দেখুন ({filteredUsers.length - visibleAdminUsers} জন বাকি)
-                </button>
-              )}
-            </div>
-            );
-          })()}
+              );
+            })()
+          )}
+
+          {/* VIEW 2: ALL ACTIVE NOW (Registered + Guest Visitors combined, paginated for 2k-5k scale) */}
+          {userListFilter === 'active' && (
+            totalActiveOnline === 0 ? (
+              <div className="p-8 rounded-3xl bg-[#111522] border border-[#252a3d] text-center space-y-2">
+                <Users className="w-10 h-10 text-emerald-400 mx-auto opacity-40" />
+                <h3 className="font-bold text-sm text-white">No users active right now</h3>
+                <p className="text-xs text-[#9da4b8] max-w-sm mx-auto">
+                  As soon as any registered user or guest visitor opens the app, they will appear live here.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {activeRegisteredUsers.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-bold text-emerald-300 uppercase tracking-wider">
+                      Active Registered Users ({activeRegisteredUsers.length.toLocaleString()})
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {activeRegisteredUsers.slice(0, visibleActiveLimit).map((u) => {
+                        const smsStats = userSmsStatsMap.get(u.id);
+                        const smsCount = smsStats?.sentByUser || 0;
+                        const unreadSms = smsStats?.unread || 0;
+                        return (
+                          <div
+                            key={u.id}
+                            onClick={() => openChatForUser(u)}
+                            className={`p-4 rounded-2xl bg-[#111522] border space-y-2.5 cursor-pointer transition-all ${
+                              unreadSms > 0
+                                ? 'border-[#ff35bb]/70 hover:border-[#ff35bb]'
+                                : 'border-emerald-500/50 hover:border-emerald-400'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-[#ff35bb] to-[#00d2ff] flex items-center justify-center text-white font-bold text-sm shrink-0">
+                                  {u.avatarText || u.name?.charAt(0).toUpperCase() || 'U'}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <h4 className="font-bold text-sm text-white truncate">{u.name}</h4>
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                      <span>Active</span>
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-emerald-300 font-mono">{u.phone}</p>
+                                </div>
+                              </div>
+                              <span className="text-[11px] font-bold text-amber-300 shrink-0">{u.coins || 0} Coins</span>
+                            </div>
+
+                            <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]">
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold font-mono-numbers border ${
+                                  unreadSms > 0
+                                    ? 'bg-[#ff35bb]/20 text-[#ff9ce0] border-[#ff35bb]/50'
+                                    : smsCount > 0
+                                    ? 'bg-[#00d2ff]/15 text-[#7ce8ff] border-[#00d2ff]/35'
+                                    : 'bg-[#0c101d] text-[#9da4b8] border-[#252a3d]'
+                                }`}
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>{smsCount} SMS</span>
+                                {unreadSms > 0 && (
+                                  <span className="px-1.5 rounded-full bg-[#ff2a5f] text-white text-[9px]">
+                                    +{unreadSms} New
+                                  </span>
+                                )}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openChatForUser(u);
+                                }}
+                                className="px-3 py-1 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1 shadow-sm"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>SMS / Chat</span>
+                              </button>
+                            </div>
+
+                            <div className="text-[10px] text-emerald-300 flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              <span>Active in app right now · {formatActiveTime(u.lastActiveAtMs)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {activeGuestVisitors.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-xs font-bold text-[#00d2ff] uppercase tracking-wider">
+                      Active Guest Visitors ({activeGuestVisitors.length.toLocaleString()})
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {activeGuestVisitors.slice(0, visibleActiveLimit).map((g, gIdx) => {
+                        const guestLabel = `Guest #${gIdx + 1} (${g.device})`;
+                        const smsStats = userSmsStatsMap.get(g.id);
+                        const smsCount = smsStats?.sentByUser || 0;
+                        const unreadSms = smsStats?.unread || 0;
+                        return (
+                          <div
+                            key={g.id}
+                            onClick={() => openChatForGuest(g, guestLabel)}
+                            className={`p-4 rounded-2xl bg-[#111522] border space-y-2.5 cursor-pointer transition-all ${
+                              unreadSms > 0
+                                ? 'border-[#ff35bb]/70 hover:border-[#ff35bb]'
+                                : 'border-[#00d2ff]/50 hover:border-[#00d2ff]'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-10 h-10 rounded-full bg-[#00d2ff]/20 border border-[#00d2ff]/40 flex items-center justify-center text-[#00d2ff] shrink-0">
+                                  {g.device.includes('PC') || g.device.includes('Desktop') || g.device.includes('Mac') ? (
+                                    <Monitor className="w-4 h-4" />
+                                  ) : (
+                                    <Smartphone className="w-4 h-4" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <h4 className="font-bold text-sm text-white truncate">Guest ({g.device})</h4>
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                      <span>Active</span>
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-[#00d2ff] font-semibold">
+                                    Viewing: {(g.currentTab || 'home').toUpperCase()} · {g.visitCount || 1} visits
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]">
+                              <span
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold font-mono-numbers border ${
+                                  unreadSms > 0
+                                    ? 'bg-[#ff35bb]/20 text-[#ff9ce0] border-[#ff35bb]/50'
+                                    : smsCount > 0
+                                    ? 'bg-[#00d2ff]/15 text-[#7ce8ff] border-[#00d2ff]/35'
+                                    : 'bg-[#0c101d] text-[#9da4b8] border-[#252a3d]'
+                                }`}
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>{smsCount} SMS</span>
+                                {unreadSms > 0 && (
+                                  <span className="px-1.5 rounded-full bg-[#ff2a5f] text-white text-[9px]">
+                                    +{unreadSms} New
+                                  </span>
+                                )}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openChatForGuest(g, guestLabel);
+                                }}
+                                className="px-3 py-1 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1 shadow-sm"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>SMS / Chat</span>
+                              </button>
+                            </div>
+
+                            <div className="text-[10px] text-emerald-300 flex items-center gap-1">
+                              <Clock className="w-3 h-3" />
+                              <span>Active in app right now · {formatActiveTime(g.lastActiveAtMs)}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <AutoScrollSentinel
+                  hasMore={activeRegisteredUsers.length > visibleActiveLimit || activeGuestVisitors.length > visibleActiveLimit}
+                  onLoadMore={() => setVisibleActiveLimit((c) => c + 60)}
+                  label="Loading more active users & visitors..."
+                />
+              </div>
+            )
+          )}
+
+          {/* VIEW 3: GUEST / ANONYMOUS VISITORS (Users without account, paginated for 2k-5k scale) */}
+          {userListFilter === 'guests' && (
+            sortedFilteredGuests.length === 0 ? (
+              <div className="p-8 rounded-3xl bg-[#111522] border border-[#252a3d] text-center space-y-2">
+                <Globe className="w-10 h-10 text-[#00d2ff] mx-auto opacity-40" />
+                <h3 className="font-bold text-sm text-white">
+                  {userSearchQuery ? 'No matching visitors found' : 'No guest visitors recorded yet'}
+                </h3>
+                <p className="text-xs text-[#9da4b8] max-w-sm mx-auto">
+                  When visitors open the app without logging in, their device info and live activity appear here automatically.
+                </p>
+              </div>
+            ) : (() => {
+              const displayedGuests = sortedFilteredGuests.slice(0, visibleAdminGuests);
+              return (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {displayedGuests.map((g, idx) => {
+                      const isGuestActive = isGuestCurrentlyActive(g);
+                      const guestLabel = `Visitor #${idx + 1} · ${g.device}`;
+                      const smsStats = userSmsStatsMap.get(g.id);
+                      const smsCount = smsStats?.sentByUser || 0;
+                      const unreadSms = smsStats?.unread || 0;
+                      return (
+                        <div
+                          key={g.id}
+                          onClick={() => openChatForGuest(g, guestLabel)}
+                          className={`p-4 rounded-2xl bg-[#111522] border space-y-2.5 transition-all cursor-pointer ${
+                            unreadSms > 0
+                              ? 'border-[#ff35bb]/65 hover:border-[#ff35bb] shadow-lg shadow-[#ff35bb]/10'
+                              : isGuestActive
+                              ? 'border-[#00d2ff]/55 hover:border-[#00d2ff] shadow-lg shadow-[#00d2ff]/5'
+                              : 'border-[#252a3d] hover:border-[#00d2ff]/40'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <div className="w-10 h-10 rounded-full bg-[#00d2ff]/15 border border-[#00d2ff]/40 flex items-center justify-center text-[#00d2ff] shrink-0">
+                                {g.device.includes('PC') || g.device.includes('Desktop') || g.device.includes('Mac') ? (
+                                  <Monitor className="w-4 h-4" />
+                                ) : (
+                                  <Smartphone className="w-4 h-4" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <h4 className="font-bold text-sm text-white truncate">
+                                    {guestLabel}
+                                  </h4>
+                                  {isGuestActive ? (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                      <span>Active</span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-slate-800/70 text-slate-400 border border-slate-700/60">
+                                      Offline
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-[11px] text-[#00d2ff] font-semibold mt-0.5">
+                                  Tab: {(g.currentTab || 'home').toUpperCase()} · {g.visitCount || 1} visits
+                                </p>
+                              </div>
+                            </div>
+
+                            {onDeleteGuestVisitor && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  soundFX.playPop();
+                                  onDeleteGuestVisitor(g.id);
+                                }}
+                                className="p-1.5 rounded-lg text-red-400 hover:bg-red-500/20 transition-colors"
+                                title="Delete visitor record"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="pt-2 border-t border-[#252a3d] flex items-center justify-between gap-2 text-[11px]">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-bold font-mono-numbers border ${
+                                unreadSms > 0
+                                  ? 'bg-[#ff35bb]/20 text-[#ff9ce0] border-[#ff35bb]/50'
+                                  : smsCount > 0
+                                  ? 'bg-[#00d2ff]/15 text-[#7ce8ff] border-[#00d2ff]/35'
+                                  : 'bg-[#0c101d] text-[#9da4b8] border-[#252a3d]'
+                              }`}
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>{smsCount} SMS</span>
+                              {unreadSms > 0 && (
+                                <span className="px-1.5 rounded-full bg-[#ff2a5f] text-white text-[9px]">
+                                  +{unreadSms} New
+                                </span>
+                              )}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openChatForGuest(g, guestLabel);
+                              }}
+                              className="px-3 py-1 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1 shadow-sm"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>SMS / Chat</span>
+                            </button>
+                          </div>
+
+                          <div className="pt-2 border-t border-[#252a3d] flex flex-col gap-1 text-[10px] text-[#9da4b8]">
+                            <div>First visit: <strong className="text-white">{formatExactDateTime(g.firstSeenAtMs)}</strong></div>
+                            <div className={`flex items-center gap-1 ${isGuestActive ? 'text-emerald-300' : 'text-[#9da4b8]'}`}>
+                              <Clock className={`w-3 h-3 shrink-0 ${isGuestActive ? 'text-emerald-400' : 'text-slate-400'}`} />
+                              <span>
+                                {isGuestActive
+                                  ? 'Currently using app'
+                                  : `Last active: ${formatActiveTime(g.lastActiveAtMs)}`}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <AutoScrollSentinel
+                    hasMore={sortedFilteredGuests.length > visibleAdminGuests}
+                    onLoadMore={() => setVisibleAdminGuests((c) => Math.min(sortedFilteredGuests.length, c + 50))}
+                    label="Loading more visitors..."
+                    remainingCount={Math.max(0, sortedFilteredGuests.length - visibleAdminGuests)}
+                  />
+                </div>
+              );
+            })()
+          )}
         </div>
       )}
 
@@ -1348,10 +2387,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     setBrokenPhotoIds(new Set());
                   }}
                   className="px-3 py-1.5 rounded-xl bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-500/40 text-xs font-bold flex items-center gap-1.5 transition-all"
-                  title="যে ছবির ফাইলগুলো সার্ভার রিস্টার্টের কারণে হারিয়ে গেছে সেগুলো একসাথে পরিষ্কার করুন"
+                  title="Clean up photo slots whose files were lost due to past server restarts"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>নষ্ট/মিসিং ছবি মুছুন ({allBrokenPhotoIds.length})</span>
+                  <span>Delete Broken/Missing Photos ({allBrokenPhotoIds.length})</span>
                 </button>
               )}
               <button
@@ -1379,10 +2418,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <p className="font-bold text-amber-300">
-                  {allBrokenPhotoIds.length}টি ছবির ফাইল পাওয়া যায়নি (সার্ভার রিস্টার্ট হওয়ার কারণে আগের /uploads/ ফাইল হারিয়ে গেছে)
+                  {allBrokenPhotoIds.length} photo files missing (previous /uploads/ files were lost after a server restart)
                 </p>
                 <p className="text-[11px] text-amber-200/80">
-                  এখন থেকে আপলোড করা সব ছবি স্থায়ীভাবে ডাটাবেজে সেভ থাকবে এবং আর কখনো হারাবে না। আগের নষ্ট স্লটগুলো সরাতে উপরে &ldquo;নষ্ট/মিসিং ছবি মুছুন&rdquo; বাটনে চাপ দিন অথবা Edit থেকে নতুন ছবি দিন।
+                  All newly uploaded photos are saved permanently in the database. Click &ldquo;Delete Broken/Missing Photos&rdquo; above to remove broken slots, or upload a new photo via Edit.
                 </p>
               </div>
             </div>
@@ -1421,7 +2460,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 >
                   <div className="flex items-center gap-3 min-w-0 flex-1">
                     {photo.imageUrl && photo.imageUrl.trim() !== '' && !photo.imageUrl.startsWith('blob:') ? (
-                      <div className="relative w-12 h-12 rounded-xl overflow-hidden border border-[#252a3d] shrink-0 bg-[#0b0e18]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          onPreviewPhoto?.(photo);
+                        }}
+                        title="Preview full photo"
+                        className="relative w-12 h-12 rounded-xl overflow-hidden border border-[#252a3d] hover:border-[#ff35bb]/60 shrink-0 bg-[#0b0e18] cursor-pointer transition-all"
+                      >
                         <img
                           src={photo.imageUrl}
                           alt={photo.title || 'Photo'}
@@ -1450,7 +2497,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             )}
                           </div>
                         )}
-                      </div>
+                      </button>
                     ) : (
                       <div className="w-12 h-12 rounded-xl bg-[#1b2138] border border-amber-500/40 shrink-0 flex items-center justify-center text-[10px] text-amber-400 font-bold">
                         #{photo.slotNumber || pIdx + 1}
@@ -1464,17 +2511,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         <h4 className="font-bold text-xs text-white truncate">{photo.title || `Slot #${photo.slotNumber}`}</h4>
                         {blurMode === 'coin' && (
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35">
-                            🪙 {coinPrice} কয়েন লক
+                            🪙 {coinPrice} Coin Lock
                           </span>
                         )}
                         {blurMode === 'blur' && (
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#ff35bb]/15 text-[#ff80d5] border border-[#ff35bb]/35">
-                            শুধু ব্লার
+                            Blur Only
                           </span>
                         )}
                         {isBroken && (
                           <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                            ফাইল নেই — পুনরায় দিন
+                            File Missing — Re-upload
                           </span>
                         )}
                       </div>
@@ -1506,10 +2553,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           ? 'bg-amber-500/25 text-amber-300 border-amber-400/60 shadow-sm shadow-amber-500/20'
                           : 'bg-[#151a2d] text-[#d5cce7] hover:text-amber-300 hover:border-amber-500/45 border-[#252a3d]'
                       }`}
-                      title={blurMode === 'coin' ? 'কয়েন লক বন্ধ করুন' : `কয়েন লক ব্লার চালু করুন (${coinPrice} Coins)`}
+                      title={blurMode === 'coin' ? 'Disable Coin Lock' : `Enable Coin Lock Blur (${coinPrice} Coins)`}
                     >
                       <Coins className={`w-3.5 h-3.5 ${blurMode === 'coin' ? 'text-amber-300' : 'text-amber-400/80'}`} />
-                      <span>{blurMode === 'coin' ? `কয়েন লক (${coinPrice})` : 'কয়েন লক'}</span>
+                      <span>{blurMode === 'coin' ? `Coin Lock (${coinPrice})` : 'Coin Lock'}</span>
                     </button>
 
                     <button
@@ -1532,10 +2579,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           ? 'bg-[#ff35bb]/25 text-[#ff9ce0] border-[#ff35bb]/60 shadow-sm shadow-[#ff35bb]/20'
                           : 'bg-[#151a2d] text-[#d5cce7] hover:text-[#ff9ce0] hover:border-[#ff35bb]/45 border-[#252a3d]'
                       }`}
-                      title={blurMode === 'blur' ? 'শুধু ব্লার বন্ধ করুন' : 'শুধু ব্লার করুন (কয়েন লক ছাড়া)'}
+                      title={blurMode === 'blur' ? 'Disable Blur Only' : 'Enable Blur Only (no Coin Lock)'}
                     >
                       <EyeOff className={`w-3.5 h-3.5 ${blurMode === 'blur' ? 'text-[#ff80d5]' : 'text-[#9da4b8]'}`} />
-                      <span>শুধু ব্লার</span>
+                      <span>Blur Only</span>
                     </button>
 
                     <button
@@ -1557,7 +2604,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         onDeletePhoto(photo.id);
                       }}
                       className="px-2 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-[11px] font-semibold flex items-center gap-1 transition-all active:scale-95"
-                      title="সরাসরি ফটো স্লট মুছুন"
+                      title="Delete photo slot"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       <span>Delete</span>
@@ -1567,24 +2614,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 );
               })}
 
-            {filteredAdminPhotos.length > visibleAdminPhotos && (
-              <div className="flex items-center gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setVisibleAdminPhotos((c) => c + 30)}
-                  className="flex-1 py-2.5 rounded-2xl bg-[#161a2b] hover:bg-[#1f2540] border border-[#252a3d] text-xs font-bold text-[#00d2ff] transition-colors"
-                >
-                  আরও ফটো দেখুন (+30 · {filteredAdminPhotos.length - visibleAdminPhotos}টি বাকি)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVisibleAdminPhotos(filteredAdminPhotos.length)}
-                  className="px-4 py-2.5 rounded-2xl bg-[#161a2b] hover:bg-[#1f2540] border border-[#252a3d] text-xs font-bold text-[#9da4b8] hover:text-white transition-colors"
-                >
-                  সব ({filteredAdminPhotos.length})
-                </button>
-              </div>
-            )}
+            <AutoScrollSentinel
+              hasMore={filteredAdminPhotos.length > visibleAdminPhotos}
+              onLoadMore={() => setVisibleAdminPhotos((c) => Math.min(filteredAdminPhotos.length, c + 30))}
+              label="Loading more photos..."
+              remainingCount={Math.max(0, filteredAdminPhotos.length - visibleAdminPhotos)}
+            />
           </div>
             );
           })()}
@@ -1609,10 +2644,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     setBrokenVideoIds(new Set());
                   }}
                   className="px-3 py-1.5 rounded-xl bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-500/40 text-xs font-bold flex items-center gap-1.5 transition-all"
-                  title="যে ভিডিও ফাইলগুলো সার্ভার বা ব্রাউজারে নেই সেগুলো একসাথে পরিষ্কার করুন"
+                  title="Clean up video slots whose files are missing on server or browser"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>নষ্ট/মিসিং ভিডিও মুছুন ({allBrokenVideoIds.length})</span>
+                  <span>Delete Broken/Missing Videos ({allBrokenVideoIds.length})</span>
                 </button>
               )}
               <button
@@ -1632,10 +2667,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-1">
                 <p className="font-bold text-amber-300">
-                  {allBrokenVideoIds.length}টি ভিডিও ফাইল অনুপলব্ধ (আগের ডিভাইস-লোকাল বা পুরোনো সার্ভারের ফাইল)
+                  {allBrokenVideoIds.length} video files unavailable (from older local-only or expired server storage)
                 </p>
                 <p className="text-[11px] text-amber-200/80">
-                  নষ্ট স্লটগুলো সরাতে উপরে &ldquo;নষ্ট/মিসিং ভিডিও মুছুন&rdquo; বাটনে চাপ দিন অথবা Edit থেকে নতুন MP4 / YouTube লিংক দিন।
+                  Click &ldquo;Delete Broken/Missing Videos&rdquo; above to remove broken slots, or add a new MP4 / YouTube link via Edit.
                 </p>
               </div>
             </div>
@@ -1662,7 +2697,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               >
                 <div className="flex items-center gap-3 min-w-0 flex-1">
                   {video.thumbnailUrl && video.thumbnailUrl.trim() !== '' && !video.thumbnailUrl.startsWith('blob:') ? (
-                    <div className="relative w-16 h-11 rounded-xl overflow-hidden border border-[#252a3d] shrink-0 bg-[#0b0e18]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        onPlayVideo?.(video);
+                      }}
+                      title="Play video"
+                      className="relative w-16 h-11 rounded-xl overflow-hidden border border-[#252a3d] hover:border-[#00d2ff]/60 shrink-0 bg-[#0b0e18] group cursor-pointer transition-all"
+                    >
                       <img
                         src={video.thumbnailUrl}
                         alt={video.title || 'Video'}
@@ -1671,32 +2714,34 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         referrerPolicy="no-referrer"
                         onError={(e) => handleImageFallback(e, getVideoThumbnailFallbackUrl(video.slotNumber || vIdx + 1))}
                         className={`w-full h-full object-cover transition-all ${
-                          isBlurred ? 'blur-[3px] scale-110 opacity-65' : ''
+                          isBlurred ? 'blur-[2px] scale-110 opacity-75' : ''
                         }`}
                       />
-                      {isBlurred && (
-                        <div className="absolute inset-0 bg-black/35 flex items-center justify-center">
-                          {blurMode === 'coin' ? (
+                      <div className="absolute inset-0 bg-black/35 group-hover:bg-black/20 flex items-center justify-center transition-colors">
+                        {isBlurred ? (
+                          blurMode === 'coin' ? (
                             <Coins className="w-4 h-4 text-amber-300 drop-shadow" />
                           ) : (
                             <EyeOff className="w-4 h-4 text-[#ff80d5] drop-shadow" />
-                          )}
-                        </div>
-                      )}
-                    </div>
+                          )
+                        ) : (
+                          <Play className="w-4 h-4 text-white fill-white drop-shadow" />
+                        )}
+                      </div>
+                    </button>
                   ) : (
-                    <div className="w-16 h-11 rounded-xl bg-[#1b2138] border border-[#252a3d] shrink-0 flex items-center justify-center text-[10px] text-[#8b4dff] font-bold relative overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        onPlayVideo?.(video);
+                      }}
+                      title="Play video"
+                      className="w-16 h-11 rounded-xl bg-[#1b2138] border border-[#252a3d] hover:border-[#00d2ff]/60 shrink-0 flex items-center justify-center gap-1 text-[10px] text-[#8b4dff] font-bold relative overflow-hidden cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5 text-white fill-white" />
                       <span>#{video.slotNumber || vIdx + 1}</span>
-                      {isBlurred && (
-                        <div className="absolute inset-0 bg-black/45 flex items-center justify-center">
-                          {blurMode === 'coin' ? (
-                            <Coins className="w-3.5 h-3.5 text-amber-300" />
-                          ) : (
-                            <EyeOff className="w-3.5 h-3.5 text-[#ff80d5]" />
-                          )}
-                        </div>
-                      )}
-                    </div>
+                    </button>
                   )}
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -1706,17 +2751,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       <h4 className="font-bold text-xs text-white truncate">{video.title || `Video #${video.slotNumber}`}</h4>
                       {blurMode === 'coin' && (
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35">
-                          🪙 {coinPrice} কয়েন লক
+                          🪙 {coinPrice} Coin Lock
                         </span>
                       )}
                       {blurMode === 'blur' && (
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#ff35bb]/15 text-[#ff80d5] border border-[#ff35bb]/35">
-                          শুধু ব্লার
+                          Blur Only
                         </span>
                       )}
                       {isVideoBroken ? (
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                          ফাইল নেই — পুনরায় দিন
+                          File Missing — Re-upload
                         </span>
                       ) : isPermanentVideoSource(video) ? (
                         <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -1752,10 +2797,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         ? 'bg-amber-500/25 text-amber-300 border-amber-400/60 shadow-sm shadow-amber-500/20'
                         : 'bg-[#151a2d] text-[#d5cce7] hover:text-amber-300 hover:border-amber-500/45 border-[#252a3d]'
                     }`}
-                    title={blurMode === 'coin' ? 'কয়েন লক বন্ধ করুন' : `কয়েন লক ব্লার চালু করুন (${coinPrice} Coins)`}
+                    title={blurMode === 'coin' ? 'Disable Coin Lock' : `Enable Coin Lock Blur (${coinPrice} Coins)`}
                   >
                     <Coins className={`w-3.5 h-3.5 ${blurMode === 'coin' ? 'text-amber-300' : 'text-amber-400/80'}`} />
-                    <span>{blurMode === 'coin' ? `কয়েন লক (${coinPrice})` : 'কয়েন লক'}</span>
+                    <span>{blurMode === 'coin' ? `Coin Lock (${coinPrice})` : 'Coin Lock'}</span>
                   </button>
 
                   <button
@@ -1778,11 +2823,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         ? 'bg-[#ff35bb]/25 text-[#ff9ce0] border-[#ff35bb]/60 shadow-sm shadow-[#ff35bb]/20'
                         : 'bg-[#151a2d] text-[#d5cce7] hover:text-[#ff9ce0] hover:border-[#ff35bb]/45 border-[#252a3d]'
                     }`}
-                    title={blurMode === 'blur' ? 'শুধু ব্লার বন্ধ করুন' : 'শুধু ব্লার করুন (কয়েন লক ছাড়া)'}
+                    title={blurMode === 'blur' ? 'Disable Blur Only' : 'Enable Blur Only (no Coin Lock)'}
                   >
                     <EyeOff className={`w-3.5 h-3.5 ${blurMode === 'blur' ? 'text-[#ff80d5]' : 'text-[#9da4b8]'}`} />
-                    <span>শুধু ব্লার</span>
+                    <span>Blur Only</span>
                   </button>
+
+                  {onPlayVideo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        onPlayVideo(video);
+                      }}
+                      className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-[#ff35bb]/25 to-[#00d2ff]/25 hover:from-[#ff35bb]/40 hover:to-[#00d2ff]/40 text-white border border-[#00d2ff]/40 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
+                      title="Play video from Admin Panel"
+                    >
+                      <Play className="w-3.5 h-3.5 text-[#00d2ff] fill-[#00d2ff]" />
+                      <span>Play</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -1803,7 +2863,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       onDeleteVideo(video.id);
                     }}
                     className="px-2 py-1.5 rounded-xl bg-red-500/10 hover:bg-red-500/25 text-red-400 border border-red-500/30 text-[11px] font-semibold flex items-center gap-1 transition-all active:scale-95"
-                    title="সরাসরি ভিডিও স্লট মুছুন"
+                    title="Delete video slot"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Delete</span>
@@ -1813,15 +2873,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               );
             })}
 
-            {videos.length > visibleAdminVideos && (
-              <button
-                type="button"
-                onClick={() => setVisibleAdminVideos((c) => c + 30)}
-                className="w-full py-2.5 rounded-2xl bg-[#161a2b] hover:bg-[#1f2540] border border-[#252a3d] text-xs font-bold text-[#00d2ff] transition-colors"
-              >
-                আরও ভিডিও দেখুন ({videos.length - visibleAdminVideos}টি বাকি)
-              </button>
-            )}
+            <AutoScrollSentinel
+              hasMore={videos.length > visibleAdminVideos}
+              onLoadMore={() => setVisibleAdminVideos((c) => Math.min(videos.length, c + 30))}
+              label="Loading more videos..."
+              remainingCount={Math.max(0, videos.length - visibleAdminVideos)}
+            />
           </div>
         </div>
       )}
@@ -1854,7 +2911,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       onDeleteComment(comment.id);
                     }}
                     className="text-red-400 hover:text-red-300 text-xs flex items-center gap-1 transition-colors active:scale-95"
-                    title="সরাসরি কমেন্ট মুছুন"
+                    title="Delete comment"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Delete</span>
@@ -1927,9 +2984,268 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       {/* SECTION 5: INBOX (USER MESSAGES) */}
       {activeSection === 'inbox' && (
         <div className="space-y-3 animate-in fade-in">
-          <div>
-            <h2 className="font-display font-bold text-base text-white">Admin Inbox (User Inquiries)</h2>
-            <p className="text-xs text-[#9da4b8]">Direct communication channel for photo requests, sponsorships, and user feedback.</p>
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-4 rounded-2xl bg-[#111522] border border-[#252a3d]">
+            <div>
+              <h2 className="font-display font-bold text-base text-white">Admin Inbox (User Inquiries)</h2>
+              <p className="text-xs text-[#9da4b8]">Direct communication channel for photo requests, sponsorships, and user feedback.</p>
+            </div>
+            {onOpenSmartChat && (
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  onOpenSmartChat();
+                }}
+                className="min-h-[42px] px-4 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] text-white text-xs font-bold flex items-center gap-2 shrink-0 shadow-lg hover:brightness-110 active:scale-95 transition-all"
+              >
+                <MessageSquare className="w-4 h-4" />
+                <span>Open Real-Time Smart Chat</span>
+                {smartChatUnreadCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-black/50 text-white text-[10px] font-mono-numbers">
+                    {smartChatUnreadCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+
+          {/* SUZIKA Official Chat Profile Pic & Gemini AI Auto-Reply Settings */}
+          <div className="p-4 sm:p-5 rounded-2xl bg-[#111522] border border-[#00d2ff]/35 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="relative w-14 h-14 rounded-full overflow-hidden border-2 border-[#00d2ff]/70 bg-[#0b0e18] shrink-0">
+                  <img
+                    src={
+                      (tempBanner.suzikaOfficialAvatarUrl || '').trim() ||
+                      (tempBanner.linkPreviewImageUrl || '').trim() ||
+                      (photos[0]?.imageUrl || '').trim() ||
+                      '/pwa-192x192.png'
+                    }
+                    alt="SUZIKA Official Avatar"
+                    onError={(e) => {
+                      (e.currentTarget as HTMLImageElement).src = '/pwa-192x192.png';
+                    }}
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="font-display font-bold text-sm text-white truncate">
+                      {(tempBanner.suzikaOfficialName || '').trim() || 'SUZIKA Official'} — Chat DP &amp; AI Auto-Reply
+                    </h3>
+                    <span
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold border ${
+                        tempBanner.suzikaAiAutoReplyEnabled !== false
+                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                          : 'bg-white/5 text-[#9da4b8] border-white/15'
+                      }`}
+                    >
+                      {tempBanner.suzikaAiAutoReplyEnabled !== false ? 'AI Auto-Reply On' : 'AI Off'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#9da4b8] mt-0.5">
+                    Displays your profile image instead of an initial letter in user chats and sends automatic AI replies.
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  const nextEnabled = tempBanner.suzikaAiAutoReplyEnabled === false;
+                  const updated = { ...tempBanner, suzikaAiAutoReplyEnabled: nextEnabled };
+                  setTempBanner(updated);
+                  onUpdateBannerConfig(updated);
+                }}
+                className={`min-h-[40px] px-3.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border shrink-0 transition-colors ${
+                  tempBanner.suzikaAiAutoReplyEnabled !== false
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/30'
+                    : 'bg-[#1a2035] text-[#9da4b8] border-[#2b3454] hover:text-white'
+                }`}
+              >
+                <Bot className="w-4 h-4" />
+                <span>{tempBanner.suzikaAiAutoReplyEnabled !== false ? 'AI Active' : 'Enable AI'}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-semibold text-[#9da4b8]">
+                  Chat Profile Display Name (Official Name)
+                </label>
+                <input
+                  type="text"
+                  value={tempBanner.suzikaOfficialName ?? 'SUZIKA Official'}
+                  onChange={(e) =>
+                    setTempBanner({ ...tempBanner, suzikaOfficialName: e.target.value })
+                  }
+                  placeholder="SUZIKA Official"
+                  className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-semibold text-[#9da4b8]">
+                  Upload Profile Photo or Enter URL
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    ref={officialChatAvatarInputRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setIsProcessingChatAvatar(true);
+                      try {
+                        const dataUrl = await compressImageFile(file, 360, 0.8);
+                        const updated = { ...tempBanner, suzikaOfficialAvatarUrl: dataUrl };
+                        setTempBanner(updated);
+                        onUpdateBannerConfig(updated);
+                        soundFX.playSuccess();
+                        setChatAiSavedNotice(true);
+                        setTimeout(() => setChatAiSavedNotice(false), 3000);
+                      } catch {
+                        // ignore invalid file
+                      } finally {
+                        setIsProcessingChatAvatar(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isProcessingChatAvatar}
+                    onClick={() => officialChatAvatarInputRef.current?.click()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#1a223d] hover:bg-[#232d52] border border-[#2e3a66] text-xs font-bold text-[#00d2ff] flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>{isProcessingChatAvatar ? 'Processing...' : 'Upload Photo'}</span>
+                  </button>
+                  <input
+                    type="url"
+                    value={tempBanner.suzikaOfficialAvatarUrl || ''}
+                    onChange={(e) =>
+                      setTempBanner({ ...tempBanner, suzikaOfficialAvatarUrl: e.target.value })
+                    }
+                    placeholder="https://... or select below"
+                    className="flex-1 min-w-0 bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {photos.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-[#9da4b8]">
+                  Or pick from your uploaded gallery photos:
+                </div>
+                <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playPop();
+                      const updated = { ...tempBanner, suzikaOfficialAvatarUrl: '/pwa-192x192.png' };
+                      setTempBanner(updated);
+                      onUpdateBannerConfig(updated);
+                    }}
+                    className={`w-11 h-11 rounded-full overflow-hidden border-2 shrink-0 transition-transform hover:scale-105 ${
+                      tempBanner.suzikaOfficialAvatarUrl === '/pwa-192x192.png'
+                        ? 'border-[#00d2ff]'
+                        : 'border-[#252a3d]'
+                    }`}
+                    title="SUZIKA Logo"
+                  >
+                    <img src="/pwa-192x192.png" alt="SUZIKA Logo" className="w-full h-full object-cover" />
+                  </button>
+                  {photos.slice(0, 10).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        const updated = { ...tempBanner, suzikaOfficialAvatarUrl: p.imageUrl };
+                        setTempBanner(updated);
+                        onUpdateBannerConfig(updated);
+                      }}
+                      className={`w-11 h-11 rounded-full overflow-hidden border-2 shrink-0 transition-transform hover:scale-105 ${
+                        tempBanner.suzikaOfficialAvatarUrl === p.imageUrl
+                          ? 'border-[#ff35bb]'
+                          : 'border-[#252a3d]'
+                      }`}
+                      title={p.title}
+                    >
+                      <img
+                        src={p.imageUrl}
+                        alt={p.title}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-semibold text-[#9da4b8]">
+                AI Auto-Reply Instructions / Persona (Optional)
+              </label>
+              <textarea
+                rows={2}
+                value={tempBanner.suzikaAiPersonaPrompt || ''}
+                onChange={(e) =>
+                  setTempBanner({ ...tempBanner, suzikaAiPersonaPrompt: e.target.value })
+                }
+                placeholder="e.g., Reply warmly in Bengali or English and recommend checking out the latest photos and videos..."
+                className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl p-2.5 text-xs text-white focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-[11px] font-semibold text-[#9da4b8]">
+                Live AI Backend Server URL (For Firebase Hosting `.web.app`, Optional)
+              </label>
+              <input
+                type="url"
+                value={tempBanner.backendApiOrigin || ''}
+                onChange={(e) =>
+                  setTempBanner({ ...tempBanner, backendApiOrigin: e.target.value })
+                }
+                placeholder="e.g., https://your-cloud-run-service.a.run.app"
+                className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
+              />
+              <p className="text-[10px] text-[#9da4b8]">
+                Paste your Cloud Run URL here after deploying so AI replies also work seamlessly from Firebase Hosting (`suzikacallpic-live.web.app`).
+              </p>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              {chatAiSavedNotice ? (
+                <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1">
+                  <Check className="w-4 h-4" /> Chat Profile &amp; AI settings saved!
+                </span>
+              ) : (
+                <span className="text-[11px] text-[#9da4b8]">
+                  Saving changes updates all user chats in real time.
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playSuccess();
+                  onUpdateBannerConfig(tempBanner);
+                  setChatAiSavedNotice(true);
+                  setTimeout(() => setChatAiSavedNotice(false), 3000);
+                }}
+                className="min-h-[38px] px-4 py-1.5 rounded-xl bg-gradient-to-r from-[#00d2ff] to-[#8b4dff] hover:brightness-110 text-white text-xs font-bold flex items-center gap-1.5 shrink-0"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Save Settings</span>
+              </button>
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -2046,7 +3362,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   🖼️ Gallery Full-Screen Image Ad
                 </span>
                 <span className="text-[11px] text-[#9da4b8] block">
-                  {tempBanner.galleryInterstitialTagUrl?.trim() ? 'Tag Configured' : 'Tag ফাঁকা (নিচে বসান ↓)'} · প্রতি {tempBanner.galleryInterstitialFrequency ?? 3} ছবিতে
+                  {tempBanner.galleryInterstitialTagUrl?.trim() ? 'Tag Configured' : 'Empty Tag (Paste below ↓)'} · Every {tempBanner.galleryInterstitialFrequency ?? 3} photos
                 </span>
               </div>
               <button
@@ -2076,7 +3392,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   🎬 Video Play Ad (VAST / Interstitial)
                 </span>
                 <span className="text-[11px] text-[#9da4b8] block">
-                  {tempBanner.videoPlayAdTagUrl?.trim() ? 'Tag Configured' : 'Tag ফাঁকা (নিচে বসান ↓)'}
+                  {tempBanner.videoPlayAdTagUrl?.trim() ? 'Tag Configured' : 'Empty Tag (Paste below ↓)'}
                 </span>
               </div>
               <button
@@ -2106,7 +3422,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-amber-300 font-bold">
                 <span className={`w-2.5 h-2.5 rounded-full ${tempBanner.isTestMode !== false ? 'bg-amber-400 animate-ping' : 'bg-emerald-400'}`} />
-                <span className="text-sm">অ্যাড মোড নির্বাচন করুন (Ad Mode Selection):</span>
+                <span className="text-sm">Ad Mode Selection:</span>
               </div>
               
               <div className="flex items-center gap-2 p-1 bg-[#141829] rounded-2xl border border-[#252a3d]">
@@ -2129,7 +3445,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       : 'text-[#9da4b8] hover:text-white'
                   }`}
                 >
-                  🧪 টেস্ট মোড (Official Test Ads)
+                  🧪 Test Mode (Official Test Ads)
                 </button>
                 <button
                   type="button"
@@ -2160,7 +3476,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       : 'text-[#9da4b8] hover:text-white'
                   }`}
                 >
-                  💰 বাস্তব বিজ্ঞাপন মোড (Real AdMob)
+                  💰 Production Mode (Real AdMob)
                 </button>
               </div>
             </div>
@@ -2169,33 +3485,33 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 rounded-xl space-y-1">
                 <p className="font-bold text-emerald-300 flex items-center gap-1.5">
                   <Check className="w-4 h-4 text-emerald-400" />
-                  <span>বাস্তব AdMob মোড সক্রিয় (Real AdMob Production Mode Active)</span>
+                  <span>Real AdMob Production Mode Active</span>
                 </p>
                 <p className="text-[11px] text-emerald-200/90 leading-relaxed">
-                  আপনার Google AdMob একাউন্টের আসল App ID এবং Ad Unit ID নিচে যুক্ত করা আছে। অ্যাপ রিলিজ করতে &quot;Save Real Advertising Settings&quot; বাটনে চাপুন।
+                  Your real Google AdMob App ID and Ad Unit IDs are configured below. Click &quot;Save Real Advertising Settings&quot; to apply changes.
                 </p>
               </div>
             ) : (
               <p className="text-[12px] text-amber-200/90 leading-relaxed">
-                ডেভেলপমেন্ট ও পরীক্ষার সময় Google অফিসিয়াল টেস্ট অ্যাড আইডি ব্যবহার করতে হবে। গুগল AdMob একাউন্ট ভেরিফাই হলে উপরের &quot;বাস্তব বিজ্ঞাপন মোড&quot; চাপুন।
+                Use Google Official Test Ad IDs during development and testing. Switch to &quot;Production Mode&quot; above once your AdMob account is verified.
               </p>
             )}
 
-            {/* Quick 4-Step Setup Guide in Bengali */}
+            {/* Quick 4-Step Setup Guide */}
             <div className="p-3 bg-[#111524] rounded-xl border border-[#252a3d] space-y-1.5 text-[11px] text-[#9da4b8]">
-              <strong className="text-white block font-display">📌 আপনার আসল AdMob আইডিগুলো:</strong>
+              <strong className="text-white block font-display">📌 Your Production AdMob IDs:</strong>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                 <div className="p-2 rounded-lg bg-[#0b0e18] border border-[#252a3d]">
-                  <b className="text-amber-300">১. App ID:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.appId}</code>
+                  <b className="text-amber-300">1. App ID:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.appId}</code>
                 </div>
                 <div className="p-2 rounded-lg bg-[#0b0e18] border border-[#252a3d]">
-                  <b className="text-amber-300">২. Banner Ad:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.bannerUnitId}</code>
+                  <b className="text-amber-300">2. Banner Ad:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.bannerUnitId}</code>
                 </div>
                 <div className="p-2 rounded-lg bg-[#0b0e18] border border-[#252a3d]">
-                  <b className="text-amber-300">৩. Interstitial Ad:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.interstitialUnitId}</code>
+                  <b className="text-amber-300">3. Interstitial Ad:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.interstitialUnitId}</code>
                 </div>
                 <div className="p-2 rounded-lg bg-[#0b0e18] border border-[#252a3d]">
-                  <b className="text-amber-300">৪. Rewarded Ad:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.rewardedUnitId}</code>
+                  <b className="text-amber-300">4. Rewarded Ad:</b> <code className="text-emerald-400 text-[10px] break-all">{REAL_ADMOB_CONFIG.rewardedUnitId}</code>
                 </div>
               </div>
             </div>
@@ -2238,11 +3554,33 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </p>
           </div>
 
+          {/* Quick Jump to Home Hero Dynamic Ad & App Promotion Manager */}
+          <div className="p-3.5 rounded-2xl bg-gradient-to-r from-[#27103d]/80 via-[#14182b] to-[#20153f]/80 border border-[#ff35bb]/40 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <span className="text-xs font-bold text-white block">
+                Home Page Hero Banner Ad &amp; App Promotion
+              </span>
+              <span className="text-[11px] text-[#d5cce7] block">
+                Configure Ads, Play Store Apps, or Website Promotion carousels in the Home Hero Banner.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                soundFX.playPop();
+                setActiveSection('banners');
+              }}
+              className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-extrabold shadow hover:opacity-95 transition-opacity shrink-0"
+            >
+              Manage Hero Banner →
+            </button>
+          </div>
+
           {/* Quick Fill Action Buttons */}
           <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-2xl bg-[#151a2d] border border-[#2b3553]">
             <div>
-              <span className="text-xs font-bold text-white block">এক ক্লিকে রিলিজ আইডি সেট করুন (One-Click Setup)</span>
-              <span className="text-[11px] text-[#9da4b8]">আপনার দেওয়া সব আসল AdMob ও AdSense আইডি স্বয়ংক্রিয়ভাবে ইনপুটে বসান।</span>
+              <span className="text-xs font-bold text-white block">One-Click Production ID Setup</span>
+              <span className="text-[11px] text-[#9da4b8]">Automatically populate your real AdMob and AdSense IDs into the fields below.</span>
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -2275,7 +3613,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 text-white text-xs font-black shadow-lg shadow-emerald-500/20 hover:brightness-110 active:scale-95 transition-all flex items-center gap-1.5"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>আসল প্রডাকশন আইডি সেট করুন (Fill Real IDs)</span>
+                <span>Fill Real IDs</span>
               </button>
 
               <button
@@ -2295,7 +3633,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 }}
                 className="px-3 py-1.5 rounded-xl bg-amber-400 text-black text-xs font-black shadow hover:brightness-110 active:scale-95 transition-all"
               >
-                টেস্ট আইডি (Test IDs)
+                Test IDs
               </button>
             </div>
           </div>
@@ -2322,14 +3660,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="w-full bg-[#111522] border border-[#252a3d] focus:border-amber-400 rounded-xl px-3 py-2 text-xs text-white font-mono"
               />
               <div className="flex items-center justify-between text-[11px] text-[#9da4b8]">
-                <span>আসল: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.appId}</code></span>
+                <span>Production: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.appId}</code></span>
                 {tempBanner.admobAppId !== REAL_ADMOB_CONFIG.appId && (
                   <button
                     type="button"
                     onClick={() => setTempBanner({ ...tempBanner, admobAppId: REAL_ADMOB_CONFIG.appId, isTestMode: false })}
                     className="text-[10px] text-[#00d2ff] hover:underline"
                   >
-                    আসল আইডি দিন
+                    Use Real ID
                   </button>
                 )}
               </div>
@@ -2355,14 +3693,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="w-full bg-[#111522] border border-[#252a3d] focus:border-amber-400 rounded-xl px-3 py-2 text-xs text-white font-mono"
               />
               <div className="flex items-center justify-between text-[11px] text-[#9da4b8]">
-                <span>আসল: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.bannerUnitId}</code></span>
+                <span>Production: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.bannerUnitId}</code></span>
                 {tempBanner.admobBannerUnitId !== REAL_ADMOB_CONFIG.bannerUnitId && (
                   <button
                     type="button"
                     onClick={() => setTempBanner({ ...tempBanner, admobBannerUnitId: REAL_ADMOB_CONFIG.bannerUnitId, isTestMode: false })}
                     className="text-[10px] text-[#00d2ff] hover:underline"
                   >
-                    আসল আইডি দিন
+                    Use Real ID
                   </button>
                 )}
               </div>
@@ -2388,14 +3726,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="w-full bg-[#111522] border border-[#252a3d] focus:border-amber-400 rounded-xl px-3 py-2 text-xs text-white font-mono"
               />
               <div className="flex items-center justify-between text-[11px] text-[#9da4b8]">
-                <span>আসল: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.interstitialUnitId}</code></span>
+                <span>Production: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.interstitialUnitId}</code></span>
                 {tempBanner.admobInterstitialUnitId !== REAL_ADMOB_CONFIG.interstitialUnitId && (
                   <button
                     type="button"
                     onClick={() => setTempBanner({ ...tempBanner, admobInterstitialUnitId: REAL_ADMOB_CONFIG.interstitialUnitId, isTestMode: false })}
                     className="text-[10px] text-[#00d2ff] hover:underline"
                   >
-                    আসল আইডি দিন
+                    Use Real ID
                   </button>
                 )}
               </div>
@@ -2421,14 +3759,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="w-full bg-[#111522] border border-[#252a3d] focus:border-amber-400 rounded-xl px-3 py-2 text-xs text-white font-mono"
               />
               <div className="flex items-center justify-between text-[11px] text-[#9da4b8]">
-                <span>আসল: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.rewardedUnitId}</code></span>
+                <span>Production: <code className="text-emerald-400">{REAL_ADMOB_CONFIG.rewardedUnitId}</code></span>
                 {tempBanner.admobRewardedUnitId !== REAL_ADMOB_CONFIG.rewardedUnitId && (
                   <button
                     type="button"
                     onClick={() => setTempBanner({ ...tempBanner, admobRewardedUnitId: REAL_ADMOB_CONFIG.rewardedUnitId, isTestMode: false })}
                     className="text-[10px] text-[#00d2ff] hover:underline"
                   >
-                    আসল আইডি দিন
+                    Use Real ID
                   </button>
                 )}
               </div>
@@ -2650,29 +3988,29 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 onChange={(e) => setTempBanner({ ...tempBanner, unlockDurationHours: Number(e.target.value) })}
                 className="bg-[#181d30] border border-[#252a3d] rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none"
               >
-                <option value={1}>১ ঘণ্টা (1 Hour)</option>
-                <option value={6}>৬ ঘণ্টা (6 Hours)</option>
-                <option value={12}>১২ ঘণ্টা (12 Hours - Recommended)</option>
-                <option value={24}>২৪ ঘণ্টা (24 Hours)</option>
-                <option value={72}>৭২ ঘণ্টা (3 Days)</option>
-                <option value={0}>স্থায়ী (Permanent Unlock)</option>
+                <option value={1}>1 Hour</option>
+                <option value={6}>6 Hours</option>
+                <option value={12}>12 Hours (Recommended)</option>
+                <option value={24}>24 Hours</option>
+                <option value={72}>72 Hours (3 Days)</option>
+                <option value={0}>Permanent Unlock</option>
               </select>
             </div>
 
             <div className="p-3 rounded-xl bg-[#111522] border border-[#252a3d] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
-                <span className="text-xs font-bold text-white block">Interstitial Ad Frequency (প্রতি কতটি ভিউতে দেখাবে)</span>
-                <span className="text-[11px] text-[#9da4b8] block">ছবি বা ভিডিও খোলার/বন্ধ করার স্বাভাবিক বিরতিতে ইন্টারস্টিশিয়াল বিজ্ঞাপন দেখানোর ব্যবধান</span>
+                <span className="text-xs font-bold text-white block">Interstitial Ad Frequency</span>
+                <span className="text-[11px] text-[#9da4b8] block">Interval between interstitial ads shown during natural transitions when opening or closing photos/videos</span>
               </div>
               <select
                 value={tempBanner.interstitialFrequency ?? 5}
                 onChange={(e) => setTempBanner({ ...tempBanner, interstitialFrequency: Number(e.target.value) })}
                 className="bg-[#181d30] border border-[#252a3d] rounded-xl px-3 py-1.5 text-xs text-white focus:outline-none"
               >
-                <option value={3}>প্রতি ৩ বার ক্লিকে (Every 3 views - High Fill)</option>
-                <option value={5}>প্রতি ৫ বার ক্লিকে (Every 5 views - Balanced)</option>
-                <option value={7}>প্রতি ৭ বার ক্লিকে (Every 7 views)</option>
-                <option value={10}>প্রতি ১০ বার ক্লিকে (Every 10 views)</option>
+                <option value={3}>Every 3 views (High Fill)</option>
+                <option value={5}>Every 5 views (Balanced)</option>
+                <option value={7}>Every 7 views</option>
+                <option value={10}>Every 10 views</option>
               </select>
             </div>
           </div>
@@ -2685,7 +4023,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   Web Version: Google AdSense &amp; Backup Ad Network
                 </h3>
                 <span className="text-[11px] text-[#9da4b8] block mt-0.5">
-                  ওয়েব ইউজারদের জন্য Google AdSense এবং পাশাপাশি Adsterra / Monetag / Direct Banner যুক্ত করুন।
+                  Configure Google AdSense along with Adsterra / Monetag / Direct Banner ads for web visitors.
                 </span>
               </div>
               <button
@@ -2746,10 +4084,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <div className="text-[11px] font-bold text-[#00d2ff]">
-                    🌐 Adsterra (Direct Link / Banner / Video VAST) ও ৫-মিনিট ফুল-স্ক্রিন ভিডিও অ্যাড
+                    🌐 Adsterra (Direct Link / Banner / Video VAST) &amp; 5-Minute Full-Screen Ad
                   </div>
                   <p className="text-[11px] text-[#9da4b8] mt-0.5">
-                    Adsterra থেকে Direct Link, Banner Key (320x50 / 300x250), Social Bar বা VAST/MP4 ভিডিও লিংক বসালে ফাঁকা ব্যানার ও প্রতি ৫ মিনিটে ফুল-স্ক্রিন অ্যাডে সরাসরি রান হবে।
+                    Add your Adsterra Direct Link, Banner Key (320x50 / 300x250), Social Bar, or VAST/MP4 video URL to serve live banner ads and 5-minute full-screen ads.
                   </p>
                 </div>
 
@@ -2762,7 +4100,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     }}
                     className="px-3 py-1.5 rounded-xl bg-[#ff35bb]/20 hover:bg-[#ff35bb]/30 border border-[#ff35bb]/40 text-[#ff8ce4] text-xs font-bold whitespace-nowrap shrink-0 transition-colors"
                   >
-                    ▶ টেস্ট ৫-মিনিট ফুল-স্ক্রিন অ্যাড
+                    ▶ Test 5-Minute Fullscreen Ad
                   </button>
                 )}
               </div>
@@ -2771,10 +4109,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="p-3 rounded-xl bg-[#111522] border border-[#252a3d] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <span className="text-xs font-bold text-white block">
-                    Timed Full-Screen Video / Interstitial Ad (প্রতি ৫ মিনিটে ফুল-স্ক্রিন অ্যাড)
+                    Timed Full-Screen Video / Interstitial Ad (Every 5 Minutes)
                   </span>
                   <span className="text-[11px] text-[#9da4b8] block">
-                    ব্যবহারকারী অ্যাপটি ব্যবহার করার নির্দিষ্ট সময় পর পর অটো ফুল-স্ক্রিন ভিডিও/স্পনসর অ্যাড চলবে (সক্রিয় ভিডিও চলাকালে বিরক্ত করবে না)।
+                    Automatically shows a full-screen video or sponsored ad at the configured interval while browsing (never interrupts active video playback).
                   </span>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -2783,10 +4121,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     onChange={(e) => setTempBanner({ ...tempBanner, timedAdIntervalMinutes: Number(e.target.value) })}
                     className="bg-[#181d30] border border-[#252a3d] rounded-xl px-2.5 py-1.5 text-xs text-white focus:outline-none"
                   >
-                    <option value={2}>প্রতি ২ মিনিট (2 min)</option>
-                    <option value={3}>প্রতি ৩ মিনিট (3 min)</option>
-                    <option value={5}>প্রতি ৫ মিনিট (5 min - Recommended)</option>
-                    <option value={10}>প্রতি ১০ মিনিট (10 min)</option>
+                    <option value={2}>Every 2 min</option>
+                    <option value={3}>Every 3 min</option>
+                    <option value={5}>Every 5 min (Recommended)</option>
+                    <option value={10}>Every 10 min</option>
                   </select>
                   <button
                     type="button"
@@ -2809,6 +4147,32 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-[#111522] border border-[#00d2ff]/30">
+                  <div>
+                    <label className="text-xs font-bold text-[#00d2ff] block mb-1">
+                      Adsterra Top 320x50 Slim Banner (Code / Script URL / Key)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={tempBanner.adsterraBanner320Tag || ''}
+                      onChange={(e) => setTempBanner({ ...tempBanner, adsterraBanner320Tag: e.target.value })}
+                      placeholder='Paste Adsterra 320x50 <script>...</script> code, Script URL, or Key'
+                      className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-xs font-bold text-[#ff8ce4] block mb-1">
+                      Adsterra In-Feed &amp; Bottom 300x250 / Native (Code / URL / Key)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={tempBanner.adsterraBanner300Tag || ''}
+                      onChange={(e) => setTempBanner({ ...tempBanner, adsterraBanner300Tag: e.target.value })}
+                      placeholder='Paste Adsterra 300x250 or Native <script>...</script> code or Key'
+                      className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white font-mono"
+                    />
+                  </div>
+                </div>
                 <div>
                   <label className="text-xs text-[#9da4b8] block mb-1">Adsterra Direct Link / SmartLink URL</label>
                   <input
@@ -2825,17 +4189,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     type="url"
                     value={tempBanner.webVideoAdUrl || ''}
                     onChange={(e) => setTempBanner({ ...tempBanner, webVideoAdUrl: e.target.value })}
-                    placeholder="https://.../vast.xml বা https://.../video-ad.mp4"
+                    placeholder="https://.../vast.xml or https://.../video-ad.mp4"
                     className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
                   />
                 </div>
                 <div>
-                  <label className="text-xs text-[#9da4b8] block mb-1">Adsterra Banner Zone Key (শুধু 32-অক্ষরের Key, কোনো লিংক নয়)</label>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Adsterra Legacy Banner Zone Key (Optional 32-char Key)</label>
                   <input
                     type="text"
                     value={tempBanner.adsterraBannerKey || ''}
                     onChange={(e) => setTempBanner({ ...tempBanner, adsterraBannerKey: e.target.value })}
-                    placeholder="যেমন: 7582598bfa55ed10e25bb7bba1896fab"
+                    placeholder="e.g., 7582598bfa55ed10e25bb7bba1896fab"
                     className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
                   />
                 </div>
@@ -2850,7 +4214,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-xs text-[#9da4b8] block mb-1">Direct Web Banner Image URL (শুধু ছবির .jpg/.png লিংক)</label>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Direct Web Banner Image URL (.jpg/.png image link only)</label>
                   <input
                     type="url"
                     value={tempBanner.webBannerImageUrl || ''}
@@ -2860,7 +4224,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-xs text-[#9da4b8] block mb-1">Direct Web Banner Click Link (ঐচ্ছিক)</label>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Direct Web Banner Click Link (Optional)</label>
                   <input
                     type="url"
                     value={tempBanner.webBannerClickUrl || ''}
@@ -2875,10 +4239,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="pt-3 border-t border-[#252a3d]/70 space-y-3">
                 <div>
                   <div className="text-[11px] font-bold text-[#ff8ce4]">
-                    🎯 দুটি নতুন Ad Placement (Gallery Image Interstitial &amp; Video Play Ad)
+                    🎯 Two Ad Placements (Gallery Image Interstitial &amp; Video Play Ad)
                   </div>
                   <p className="text-[11px] text-[#9da4b8] mt-0.5">
-                    গ্যালারি থেকে ছবি ওপেন করলে এবং ভিডিও প্লে করলে অনুমোদিত Adsterra Interstitial অথবা VAST Video Ad দেখানো হবে (কোনো Social Bar স্ক্রিপ্ট বা ফেক অ্যাড ছাড়া)। বিজ্ঞাপন লোড না হলে ছবি/ভিডিও স্বাভাবিকভাবেই চলবে।
+                    Displays approved Adsterra Interstitial or VAST Video Ads when opening gallery photos or playing videos (no Social Bar script or fake ads). If an ad fails to load, the photo or video plays normally.
                   </p>
                 </div>
 
@@ -2887,10 +4251,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <span className="text-xs font-bold text-white block">
-                        ১. Full-Screen Image Advertisement (Gallery Photo Open)
+                        1. Full-Screen Image Advertisement (Gallery Photo Open)
                       </span>
                       <span className="text-[11px] text-[#9da4b8] block">
-                        Gallery থেকে ছবি ওপেন করলে নির্দিষ্ট বিরতিতে ইন্টারস্টিশিয়াল বিজ্ঞাপন দেখাবে; বন্ধ করলে ছবি ওপেন হবে।
+                        Shows an interstitial ad at the configured interval when opening photos from the Gallery; closing opens the photo.
                       </span>
                     </div>
                     <button
@@ -2918,7 +4282,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="text-xs text-[#9da4b8] block mb-1">
-                        কতটি ছবি ওপেনে দেখাবে (Frequency)
+                        Show Frequency (Photos Opened)
                       </label>
                       <select
                         value={tempBanner.galleryInterstitialFrequency ?? 3}
@@ -2930,17 +4294,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         }
                         className="w-full bg-[#181d30] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
                       >
-                        <option value={2}>প্রতি ২টি ছবি ওপেনে ১ বার</option>
-                        <option value={3}>প্রতি ৩টি ছবি ওপেনে ১ বার (Recommended)</option>
-                        <option value={4}>প্রতি ৪টি ছবি ওপেনে ১ বার</option>
-                        <option value={5}>প্রতি ৫টি ছবি ওপেনে ১ বার</option>
-                        <option value={6}>প্রতি ৬টি ছবি ওপেনে ১ বার</option>
+                        <option value={2}>Every 2 photos opened</option>
+                        <option value={3}>Every 3 photos opened (Recommended)</option>
+                        <option value={4}>Every 4 photos opened</option>
+                        <option value={5}>Every 5 photos opened</option>
+                        <option value={6}>Every 6 photos opened</option>
                       </select>
                     </div>
 
                     <div>
                       <label className="text-xs text-[#9da4b8] block mb-1">
-                        সর্বনিম্ন বিরতি (Cooldown Gap)
+                        Minimum Cooldown Gap
                       </label>
                       <select
                         value={tempBanner.galleryInterstitialCooldownSeconds ?? 45}
@@ -2952,17 +4316,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         }
                         className="w-full bg-[#181d30] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
                       >
-                        <option value={30}>কমপক্ষে ৩০ সেকেন্ড বিরতি</option>
-                        <option value={45}>কমপক্ষে ৪৫ সেকেন্ড বিরতি (Recommended)</option>
-                        <option value={60}>কমপক্ষে ৬০ সেকেন্ড বিরতি</option>
-                        <option value={90}>কমপক্ষে ৯০ সেকেন্ড বিরতি</option>
+                        <option value={30}>Minimum 30 seconds</option>
+                        <option value={45}>Minimum 45 seconds (Recommended)</option>
+                        <option value={60}>Minimum 60 seconds</option>
+                        <option value={90}>Minimum 90 seconds</option>
                       </select>
                     </div>
                   </div>
 
                   <div>
                     <label className="text-xs text-[#9da4b8] block mb-1">
-                      Adsterra Interstitial Tag / Script URL অথবা Snippet (Gallery Image Ad)
+                      Adsterra Interstitial Tag / Script URL or Snippet (Gallery Image Ad)
                     </label>
                     <textarea
                       rows={2}
@@ -2970,13 +4334,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       onChange={(e) =>
                         setTempBanner({ ...tempBanner, galleryInterstitialTagUrl: e.target.value })
                       }
-                      placeholder='https://.../invoke.js অথবা Adsterra <script>...</script> কোড দিন (Social Bar দেবেন না)'
+                      placeholder='https://.../invoke.js or Adsterra <script>...</script> code (do not paste Social Bar)'
                       className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white font-mono"
                     />
                     {parseAdsterraTag(tempBanner.galleryInterstitialTagUrl, tempBanner.webAdScriptUrl)
                       .isSocialBarConflict && (
                       <p className="text-[11px] text-red-400 mt-1 font-semibold">
-                        ⚠ সতর্কতা: এটি আপনার Social Bar URL-এর সাথে মিলে গেছে! অনুগ্রহ করে আলাদা Adsterra Interstitial / Display Tag দিন।
+                        ⚠ Warning: This matches your Social Bar URL! Please use a separate Adsterra Interstitial / Display Tag.
                       </p>
                     )}
                   </div>
@@ -2987,10 +4351,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <span className="text-xs font-bold text-white block">
-                        ২. Video Play Advertisement (Before Video Plays)
+                        2. Video Play Advertisement (Before Video Plays)
                       </span>
                       <span className="text-[11px] text-[#9da4b8] block">
-                        ভিডিও প্লে করার আগে Adsterra VAST বা Interstitial অ্যাড দেখাবে; বন্ধ করলে বা লোড না হলে ভিডিও সরাসরি চলবে।
+                        Shows an Adsterra VAST or Interstitial ad before video playback; closing or skipping plays the video right away.
                       </span>
                     </div>
                     <button
@@ -3017,7 +4381,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="text-xs text-[#9da4b8] block mb-1">
-                        Video Ad বিরতি (Cooldown)
+                        Video Ad Cooldown
                       </label>
                       <select
                         value={tempBanner.videoPlayAdCooldownSeconds ?? 0}
@@ -3029,21 +4393,21 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         }
                         className="w-full bg-[#181d30] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
                       >
-                        <option value={0}>প্রতিটি ভিডিও প্লে-তে দেখাবে (Recommended)</option>
-                        <option value={30}>৩০ সেকেন্ড বিরতি</option>
-                        <option value={60}>৬০ সেকেন্ড বিরতি</option>
-                        <option value={120}>২ মিনিট বিরতি</option>
+                        <option value={0}>Show before every video play (Recommended)</option>
+                        <option value={30}>30 seconds cooldown</option>
+                        <option value={60}>60 seconds cooldown</option>
+                        <option value={120}>2 minutes cooldown</option>
                       </select>
                     </div>
 
                     <div className="p-2.5 rounded-xl bg-[#0b0e18] border border-[#252a3d] text-[11px] text-[#9da4b8] flex items-center">
-                      <span>Social Bar স্ক্রিপ্ট ভিডিও অ্যাড হিসেবে ব্যবহার হবে না এবং Banner-এর সাথে কোনো Conflict করবে না।</span>
+                      <span>Social Bar scripts are never used as Video Ads and will not conflict with Banner placements.</span>
                     </div>
                   </div>
 
                   <div>
                     <label className="text-xs text-[#9da4b8] block mb-1">
-                      Adsterra VAST Video Tag URL অথবা Interstitial &lt;script&gt; Tag
+                      Adsterra VAST Video Tag URL or Interstitial &lt;script&gt; Tag
                     </label>
                     <textarea
                       rows={2}
@@ -3051,19 +4415,168 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       onChange={(e) =>
                         setTempBanner({ ...tempBanner, videoPlayAdTagUrl: e.target.value })
                       }
-                      placeholder='https://.../vast?... (VAST XML URL) অথবা Adsterra Interstitial <script> কোড দিন'
+                      placeholder='https://.../vast?... (VAST XML URL) or Adsterra Interstitial <script> code'
                       className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#8b4dff] rounded-xl px-3 py-2 text-xs text-white font-mono"
                     />
                     {parseAdsterraTag(tempBanner.videoPlayAdTagUrl, tempBanner.webAdScriptUrl)
                       .isSocialBarConflict && (
                       <p className="text-[11px] text-red-400 mt-1 font-semibold">
-                        ⚠ সতর্কতা: Social Bar URL ভিডিও অ্যাডে ব্যবহার করা যাবে না! অনুগ্রহ করে Adsterra VAST Video Tag অথবা Interstitial Tag দিন।
+                        ⚠ Warning: Social Bar URL cannot be used for Video Ads! Please enter an Adsterra VAST Video Tag or Interstitial Tag.
                       </p>
                     )}
                   </div>
                 </div>
               </div>
             </div>
+          </div>
+
+          {/* Separate Responsive Advertisement Box Settings (Home Page Independent Ad Slot) */}
+          <div className="p-4 rounded-2xl bg-[#0b0e18] border border-[#00d2ff]/40 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-white uppercase tracking-wider">
+                  Separate Responsive Advertisement Box (Desktop 728×90 / Mobile 320×100)
+                </h3>
+                <p className="text-[11px] text-[#9da4b8] mt-0.5">
+                  Independent ad section outside the hero photo cards. Displays a clean empty placeholder when no valid Ad Unit or Script is configured.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  soundFX.playPop();
+                  setTempBanner({
+                    ...tempBanner,
+                    separateAdEnabled: tempBanner.separateAdEnabled === false ? true : false,
+                  });
+                }}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shrink-0 ${
+                  tempBanner.separateAdEnabled !== false
+                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40'
+                    : 'bg-red-500/20 text-red-400 border border-red-500/40'
+                }`}
+              >
+                {tempBanner.separateAdEnabled !== false ? '✓ Section Enabled' : '✕ Section Hidden'}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="text-xs text-[#9da4b8] block mb-1">Ad Network Provider</label>
+                <select
+                  value={tempBanner.separateAdProvider || 'none'}
+                  onChange={(e) =>
+                    setTempBanner({
+                      ...tempBanner,
+                      separateAdProvider: e.target.value as AppBannerConfig['separateAdProvider'],
+                    })
+                  }
+                  className="w-full bg-[#181d30] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white focus:outline-none"
+                >
+                  <option value="none">None (Clean Empty Placeholder)</option>
+                  <option value="adsense">Google AdSense (Web)</option>
+                  <option value="admob">Google AdMob (Android)</option>
+                  <option value="custom_tag">Custom Ad Network Script / Tag</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-xs text-[#9da4b8] block mb-1">
+                  Display Frequency (Every N Loads)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={tempBanner.separateAdFrequencyEveryN ?? 1}
+                  onChange={(e) =>
+                    setTempBanner({
+                      ...tempBanner,
+                      separateAdFrequencyEveryN: Math.max(1, Number(e.target.value || 1)),
+                    })
+                  }
+                  className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono-numbers"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs text-[#9da4b8] block mb-1">
+                  Cooldown Between Ads (Minutes)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={1440}
+                  value={tempBanner.separateAdCooldownMinutes ?? 0}
+                  onChange={(e) =>
+                    setTempBanner({
+                      ...tempBanner,
+                      separateAdCooldownMinutes: Math.max(0, Number(e.target.value || 0)),
+                    })
+                  }
+                  className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono-numbers"
+                />
+              </div>
+            </div>
+
+            {tempBanner.separateAdProvider === 'adsense' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Desktop AdSense Slot ID (728×90)</label>
+                  <input
+                    type="text"
+                    value={tempBanner.separateAdDesktopSlot || ''}
+                    onChange={(e) =>
+                      setTempBanner({ ...tempBanner, separateAdDesktopSlot: e.target.value })
+                    }
+                    placeholder="e.g. 1234567890"
+                    className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs text-[#9da4b8] block mb-1">Mobile AdSense Slot ID (320×100)</label>
+                  <input
+                    type="text"
+                    value={tempBanner.separateAdMobileSlot || ''}
+                    onChange={(e) =>
+                      setTempBanner({ ...tempBanner, separateAdMobileSlot: e.target.value })
+                    }
+                    placeholder="e.g. 0987654321"
+                    className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
+                  />
+                </div>
+              </div>
+            )}
+
+            {tempBanner.separateAdProvider === 'admob' && (
+              <div>
+                <label className="text-xs text-[#9da4b8] block mb-1">Android AdMob Banner Unit ID</label>
+                <input
+                  type="text"
+                  value={tempBanner.separateAdAdMobUnitId || ''}
+                  onChange={(e) =>
+                    setTempBanner({ ...tempBanner, separateAdAdMobUnitId: e.target.value })
+                  }
+                  placeholder="ca-app-pub-XXXXXXXXXXXXXXXX/XXXXXXXXXX"
+                  className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
+                />
+              </div>
+            )}
+
+            {tempBanner.separateAdProvider === 'custom_tag' && (
+              <div>
+                <label className="text-xs text-[#9da4b8] block mb-1">Real Ad Network &lt;script&gt; Code</label>
+                <textarea
+                  rows={2}
+                  value={tempBanner.separateAdCustomCode || ''}
+                  onChange={(e) =>
+                    setTempBanner({ ...tempBanner, separateAdCustomCode: e.target.value })
+                  }
+                  placeholder="Paste <script>...</script> code"
+                  className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono"
+                />
+              </div>
+            )}
           </div>
 
           {/* Setup Guide */}
@@ -3091,9 +4604,43 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
         </form>
       )}
 
+      {/* SECTION 5.5: TELEGRAM GROUPS, CHANNELS & LINKS */}
+      {activeSection === 'telegram' && (
+        <AdminTelegramLinksManager
+          tempBanner={tempBanner}
+          setTempBanner={setTempBanner}
+          onUpdateBannerConfig={onUpdateBannerConfig}
+        />
+      )}
+
+      {/* SECTION 5.6: FEATURED APP / PROFILE LINK SETTINGS */}
+      {activeSection === 'featured_link' && (
+        <AdminFeaturedAppLinkManager
+          featuredAppLink={featuredAppLink || DEFAULT_FEATURED_APP_LINK}
+          onUpdateFeaturedAppLink={
+            onUpdateFeaturedAppLink ||
+            (async () => ({ ok: false, error: 'Featured Link handler unavailable.' }))
+          }
+          photos={photos}
+          backendApiOrigin={bannerConfig.backendApiOrigin}
+        />
+      )}
+
       {/* SECTION 6: BANNERS & TEXT */}
       {activeSection === 'banners' && (
-        <form onSubmit={handleSaveBanner} className="space-y-4 animate-in fade-in p-5 rounded-3xl bg-[#111522] border border-[#252a3d]">
+        <div className="space-y-4 animate-in fade-in">
+          <AdminHeroBannerManager
+            tempBanner={tempBanner}
+            setTempBanner={setTempBanner}
+            onUpdateBannerConfig={onUpdateBannerConfig}
+            photosCount={photos.length}
+            onNotifySaved={() => {
+              setBannerSaveNotice(true);
+              setTimeout(() => setBannerSaveNotice(false), 3000);
+            }}
+          />
+
+        <form onSubmit={handleSaveBanner} className="space-y-4 p-5 rounded-3xl bg-[#111522] border border-[#252a3d]">
           <div>
             <h2 className="font-display font-bold text-base text-white">Live Banner & Ad Copy Controls</h2>
             <p className="text-xs text-[#9da4b8]">Edit headings, hero text, and sponsorship copy shown across the app.</p>
@@ -3173,11 +4720,90 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 />
               </div>
             </div>
+
+            {/* Quick Adsterra Banner & Direct Link Sync inside Banners & Text */}
+            <div className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#00d2ff]/35 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-bold text-[#00d2ff]">
+                    Adsterra Banner Code &amp; Direct Link (Live Sync)
+                  </h3>
+                  <p className="text-[11px] text-[#9da4b8]">
+                    Paste top 320x50, in-feed 300x250/Native codes or Direct Link and save to update all galleries and Private VIP pages live.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playPop();
+                      const nextVal = !(tempBanner.enableAds !== false || tempBanner.enableWebAdSense);
+                      setTempBanner({ ...tempBanner, enableAds: nextVal, enableWebAdSense: nextVal });
+                    }}
+                    className={`px-2.5 py-1 rounded-xl text-[11px] font-bold border ${
+                      tempBanner.enableAds !== false || tempBanner.enableWebAdSense
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-red-500/20 text-red-300 border-red-500/40'
+                    }`}
+                  >
+                    {tempBanner.enableAds !== false || tempBanner.enableWebAdSense ? '✓ Ads On' : '✕ Ads Off'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      soundFX.playSuccess();
+                      const synced = { ...tempBanner, updatedAtMs: Date.now() };
+                      setTempBanner(synced);
+                      onUpdateBannerConfig(synced);
+                      setBannerSaveNotice(true);
+                      setTimeout(() => setBannerSaveNotice(false), 3000);
+                    }}
+                    className="px-3 py-1 rounded-xl bg-gradient-to-r from-[#00d2ff] to-[#8b4dff] text-white text-[11px] font-extrabold shadow"
+                  >
+                    Save Live Sync
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-[11px] text-[#9da4b8] block mb-1">Top 320x50 Banner Code / URL / Key</label>
+                  <textarea
+                    rows={2}
+                    value={tempBanner.adsterraBanner320Tag || ''}
+                    onChange={(e) => setTempBanner({ ...tempBanner, adsterraBanner320Tag: e.target.value })}
+                    placeholder='<script>atOptions=...</script> or Script URL'
+                    className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-2.5 py-1.5 text-xs text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-[#9da4b8] block mb-1">In-Feed &amp; Bottom 300x250 / Native Code / URL</label>
+                  <textarea
+                    rows={2}
+                    value={tempBanner.adsterraBanner300Tag || ''}
+                    onChange={(e) => setTempBanner({ ...tempBanner, adsterraBanner300Tag: e.target.value })}
+                    placeholder='<script>...</script> or Native/300x250 Tag'
+                    className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-2.5 py-1.5 text-xs text-white font-mono"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="text-[11px] text-[#9da4b8] block mb-1">Adsterra Direct Link / SmartLink URL</label>
+                  <input
+                    type="url"
+                    value={tempBanner.webSmartLinkUrl || ''}
+                    onChange={(e) => setTempBanner({ ...tempBanner, webSmartLinkUrl: e.target.value })}
+                    placeholder="https://www.effectivegatecpm.com/..."
+                    className="w-full bg-[#111522] border border-[#252a3d] rounded-xl px-3 py-1.5 text-xs text-white font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
             <div className="pt-4 border-t border-[#252a3d] space-y-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-[#00d2ff]" />
                 <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                  Upload Permission & Security (আপলোড ও সিকিউরিটি)
+                  Upload Permission &amp; Security
                 </h3>
               </div>
 
@@ -3185,12 +4811,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#252a3d] flex flex-wrap items-center justify-between gap-3">
                 <div className="max-w-md">
                   <span className="text-xs font-bold text-white block">
-                    Visitor Uploads (সাধারণ মানুষ ছবি/ভিডিও আপলোড করতে পারবে?)
+                    Public Visitor Uploads (Allow regular users to upload photos/videos?)
                   </span>
                   <span className="text-[11px] text-[#9da4b8] block mt-0.5">
                     {tempBanner.allowPublicUploads !== false
-                      ? '✓ সবার জন্য উন্মুক্ত: যেকোনো সাধারণ ইউজার সরাসরি ছবি ও ভিডিও আপলোড করতে পারবে।'
-                      : '🔒 শুধুমাত্র অ্যাডমিন: সাধারণ ইউজারদের জন্য আপলোড বন্ধ থাকবে, শুধু আপনি পারবেন।'}
+                      ? '✓ Open to All: Any visitor can upload photos and videos directly.'
+                      : '🔒 Admin Only: Public uploads are disabled; only Admin can upload.'}
                   </span>
                 </div>
                 <button
@@ -3208,7 +4834,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       : 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
                   }`}
                 >
-                  {tempBanner.allowPublicUploads !== false ? '✓ সবার জন্য চালু' : '🔒 শুধু অ্যাডমিন মোড'}
+                  {tempBanner.allowPublicUploads !== false ? '✓ Enabled for All' : '🔒 Admin Only'}
                 </button>
               </div>
 
@@ -3217,7 +4843,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               {/* Admin Passcode PIN */}
               <div className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#252a3d]">
                 <label className="block text-xs font-bold text-white mb-1">
-                  Change Admin Passcode (অ্যাডমিন পিন কোড পরিবর্তন)
+                  Change Admin Passcode (PIN)
                 </label>
                 <div className="flex items-center gap-2">
                   <div className="relative flex-1">
@@ -3240,34 +4866,34 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   </div>
                 </div>
                 <span className="text-[11px] text-[#9da4b8] mt-1 block">
-                  পিনটি সর্বদা গোপন ও মাস্কড রাখা হয়েছে। দেখতে চাইলে পাশের চোখ আইকনে ক্লিক করতে পারেন।
+                  Your PIN is kept private and masked by default. Click the eye icon to reveal it.
                 </span>
               </div>
 
               {/* Downloaded Photo IMO Watermark */}
               <div className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#ff35bb]/35">
                 <label className="block text-xs font-bold text-white mb-1">
-                  ডাউনলোড করা ছবির নিচে ইমু নাম্বার / ওয়াটারমার্ক (Photo Save Watermark)
+                  Photo Save Watermark Text (Bottom-left stamp on downloaded photos)
                 </label>
                 <input
                   type="text"
                   value={tempBanner.photoWatermarkText ?? '01632067905 ইমু নাম্বার'}
                   onChange={(e) => setTempBanner({ ...tempBanner, photoWatermarkText: e.target.value })}
                   className="w-full bg-[#111522] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white"
-                  placeholder="01632067905 ইমু নাম্বার"
+                  placeholder="Enter watermark text..."
                 />
                 <span className="text-[11px] text-[#9da4b8] mt-1 block">
-                  যেকোনো ছবি ডাউনলোড/সেভ করার পর ছবির নিচের বাম পাশে এই লেখাটি স্থায়ীভাবে যুক্ত হবে।
+                  Permanently stamped on the bottom-left corner whenever a photo is downloaded or saved.
                 </span>
               </div>
 
-              {/* WhatsApp / IMO Link Preview Customizer (যেই পিক দিবেন সেটাই প্রিভিউ হবে) */}
+              {/* WhatsApp / IMO Link Preview Customizer */}
               <div className="p-4 rounded-2xl bg-gradient-to-br from-[#191332] via-[#121528] to-[#0d192b] border border-[#ff35bb]/45 space-y-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Sparkles className="w-4 h-4 text-[#ff35bb]" />
                     <label className="text-xs font-black text-white block">
-                      WhatsApp / IMO লিংক প্রিভিউ ছবি সেট করুন (Link Preview Image)
+                      WhatsApp / IMO Link Preview Image Customizer
                     </label>
                   </div>
                   <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[10px] font-bold">
@@ -3279,7 +4905,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 <div className="rounded-2xl overflow-hidden bg-[#0b0e18] border border-[#2b314d] shadow-xl max-w-md">
                   <div className="relative aspect-[1200/630] w-full bg-[#080a12] overflow-hidden">
                     <img
-                      src={(tempBanner.linkPreviewImageUrl || '').trim() || '/link-preview-v4.jpg'}
+                      src={(tempBanner.linkPreviewImageUrl || '').trim() || '/link-preview-v5.jpg'}
                       alt="Link Preview"
                       className="w-full h-full object-cover"
                     />
@@ -3319,7 +4945,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>
-                      {isFittingLinkPreview ? 'প্রসেস হচ্ছে...' : 'ফোন/পিসি থেকে নতুন পিক দিন'}
+                      {isFittingLinkPreview ? 'Processing...' : 'Upload Preview Photo from Device'}
                     </span>
                   </button>
 
@@ -3330,7 +4956,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       className="px-3 py-2 rounded-xl bg-[#181d30] hover:bg-[#232b45] text-[#9da4b8] hover:text-white text-xs font-semibold border border-[#252a3d] flex items-center gap-1.5 transition-all"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>ডিফল্ট পিকে ফিরুন</span>
+                      <span>Reset to Default Image</span>
                     </button>
                   )}
                 </div>
@@ -3339,7 +4965,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 {photos.length > 0 && (
                   <div className="space-y-1.5">
                     <span className="text-[11px] font-bold text-[#9da4b8] block">
-                      অথবা আপনার আপলোড করা গ্যালারি থেকে ১ ক্লিকে প্রিভিউ পিক বেছে নিন:
+                      Or pick a preview image from your uploaded gallery in 1 click:
                     </span>
                     <div className="flex items-center gap-2 overflow-x-auto pb-1">
                       {photos.slice(0, 14).map((p) => (
@@ -3357,7 +4983,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             className="w-full h-full object-cover"
                           />
                           <span className="absolute inset-x-0 bottom-0 bg-black/70 text-[9px] text-white font-bold text-center py-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                            সেট করুন
+                            Select
                           </span>
                         </button>
                       ))}
@@ -3369,7 +4995,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div>
                     <label className="text-[11px] text-[#9da4b8] block mb-1">
-                      প্রিভিউ টাইটেল (Link Preview Title)
+                      Link Preview Title
                     </label>
                     <input
                       type="text"
@@ -3381,7 +5007,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   </div>
                   <div>
                     <label className="text-[11px] text-[#9da4b8] block mb-1">
-                      অথবা ডাইরেক্ট ছবি লিংক (Image URL https://...)
+                      Or Direct Image URL (https://...)
                     </label>
                     <input
                       type="url"
@@ -3397,7 +5023,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                           linkPreviewUpdatedAt: Date.now(),
                         })
                       }
-                      placeholder="https://... (ঐচ্ছিক)"
+                      placeholder="https://... (optional)"
                       className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-[#00d2ff]"
                     />
                   </div>
@@ -3405,7 +5031,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
                 <div>
                   <label className="text-[11px] text-[#9da4b8] block mb-1">
-                    প্রিভিউ বিবরণ (Link Preview Description)
+                    Link Preview Description
                   </label>
                   <input
                     type="text"
@@ -3425,18 +5051,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       setTempBanner(next);
                       onUpdateBannerConfig(next);
                       const created = await createPreviewLinkVariant(
-                        next.linkPreviewImageUrl || '/link-preview-v4.jpg',
+                        next.linkPreviewImageUrl || '/link-preview-v5.jpg',
                         next.linkPreviewTitle,
                         next.linkPreviewDescription
                       );
                       const uniqueUrl = buildPreviewVariantUrl(created.id, next.customShareUrl);
                       await copyToClipboard(uniqueUrl).catch(() => {});
-                      setLinkPreviewNotice(`✓ সেভ হয়েছে এবং নতুন ইউনিক লিংক তৈরি ও কপি হয়েছে: ${uniqueUrl}`);
+                      setLinkPreviewNotice(`✓ Saved and generated new unique link (copied): ${uniqueUrl}`);
                     }}
                     className="px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
                   >
                     <Link2 className="w-3.5 h-3.5" />
-                    <span>সেভ + নতুন ইউনিক লিংক তৈরি করুন</span>
+                    <span>Save + Create Unique Link</span>
                   </button>
 
                   <button
@@ -3462,7 +5088,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     className="px-3.5 py-2 rounded-xl bg-[#00d2ff]/20 hover:bg-[#00d2ff]/30 text-[#00d2ff] border border-[#00d2ff]/40 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
                   >
                     <Share2 className="w-3.5 h-3.5" />
-                    <span>ছবিসহ শেয়ার টেস্ট</span>
+                    <span>Test Share with Image</span>
                   </button>
 
                   <button
@@ -3474,12 +5100,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         tempBanner.linkPreviewUpdatedAt || Date.now()
                       );
                       await copyToClipboard(shareUrl);
-                      setLinkPreviewNotice(`✓ /xx শেয়ার লিংক কপি হয়েছে: ${shareUrl}`);
+                      setLinkPreviewNotice(`✓ /xx share link copied: ${shareUrl}`);
                     }}
                     className="px-3.5 py-2 rounded-xl bg-[#181d30] hover:bg-[#232b45] text-white border border-[#252a3d] text-xs font-semibold flex items-center gap-1.5 transition-all active:scale-95"
                   >
                     <Copy className="w-3.5 h-3.5 text-[#ff35bb]" />
-                    <span>/xx লিংক কপি</span>
+                    <span>Copy /xx Link</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      soundFX.playSuccess();
+                      const imoUrl = buildImoShareUrl(tempBanner.customShareUrl);
+                      await copyToClipboard(imoUrl);
+                      setLinkPreviewNotice(`✓ IMO special link copied: ${imoUrl}`);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Copy IMO Link</span>
                   </button>
                 </div>
 
@@ -3496,11 +5136,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       <div className="flex items-center gap-1.5">
                         <Link2 className="w-4 h-4 text-[#ff35bb]" />
                         <span className="text-xs font-black text-white">
-                          নতুন ছবি দিয়ে তৈরি ইউনিক লিংকসমূহ ({previewLinks.length}টি)
+                          Unique Links Generated by Image ({previewLinks.length})
                         </span>
                       </div>
                       <span className="text-[10px] font-bold text-[#00d2ff]">
-                        প্রতিটি ছবির আলাদা আলাদা লিংক
+                        Separate link per preview image
                       </span>
                     </div>
 
@@ -3523,7 +5163,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             />
                             <div className="min-w-0 flex-1">
                               <span className="inline-block px-1.5 py-0.5 rounded bg-[#ff35bb]/25 text-[#ff8be0] text-[9px] font-black mb-0.5">
-                                সর্বশেষ নতুন লিংক
+                                Latest Generated Link
                               </span>
                               <div className="text-[11px] font-mono text-[#00d2ff] truncate">
                                 {featuredUrl}
@@ -3542,7 +5182,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                 <Copy className="w-3.5 h-3.5" />
                               )}
                               <span>
-                                {copiedVariantLinkId === featured.id ? 'কপি হয়েছে!' : 'নতুন লিংক কপি করুন'}
+                                {copiedVariantLinkId === featured.id ? 'Copied!' : 'Copy New Link'}
                               </span>
                             </button>
                             <button
@@ -3558,7 +5198,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                               className="px-3 py-1.5 rounded-lg bg-[#00d2ff]/20 hover:bg-[#00d2ff]/30 text-[#00d2ff] border border-[#00d2ff]/40 text-[11px] font-bold flex items-center gap-1 transition-all active:scale-95"
                             >
                               <Share2 className="w-3.5 h-3.5" />
-                              <span>ছবিসহ শেয়ার</span>
+                              <span>Share with Image</span>
                             </button>
                             <a
                               href={featuredUrl}
@@ -3567,16 +5207,16 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                               className="px-2.5 py-1.5 rounded-lg bg-[#181d30] hover:bg-[#232b45] text-[#9da4b8] hover:text-white border border-[#252a3d] text-[11px] font-semibold flex items-center gap-1 transition-colors"
                             >
                               <ExternalLink className="w-3 h-3" />
-                              <span>খুলুন</span>
+                              <span>Open</span>
                             </a>
                             <button
                               type="button"
                               onClick={() => handleDeletePreviewLink(featured.id)}
-                              title="ডিলিট করুন"
+                              title="Delete"
                               className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 text-[11px] font-semibold flex items-center gap-1 transition-all"
                             >
                               <Trash2 className="w-3 h-3" />
-                              <span>মুছুন</span>
+                              <span>Delete</span>
                             </button>
                           </div>
                         </div>
@@ -3613,7 +5253,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handleCopyVariantUrl(variant)}
-                                  title="লিংক কপি করুন"
+                                  title="Copy Link"
                                   className="px-2 py-1.5 rounded-lg bg-[#1c2238] hover:bg-[#262f4d] text-white text-[10px] font-bold flex items-center gap-1 transition-all"
                                 >
                                   {copiedVariantLinkId === variant.id ? (
@@ -3622,7 +5262,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                     <Copy className="w-3 h-3 text-[#ff35bb]" />
                                   )}
                                   <span className="hidden sm:inline">
-                                    {copiedVariantLinkId === variant.id ? 'কপিড' : 'কপি'}
+                                    {copiedVariantLinkId === variant.id ? 'Copied' : 'Copy'}
                                   </span>
                                 </button>
                                 <button
@@ -3635,7 +5275,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                       variant.title
                                     );
                                   }}
-                                  title="ছবিসহ শেয়ার"
+                                  title="Share with Image"
                                   className="p-1.5 rounded-lg bg-[#00d2ff]/15 hover:bg-[#00d2ff]/30 text-[#00d2ff] transition-all"
                                 >
                                   <Share2 className="w-3.5 h-3.5" />
@@ -3643,7 +5283,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                                 <button
                                   type="button"
                                   onClick={() => handleDeletePreviewLink(variant.id)}
-                                  title="ডিলিট করুন"
+                                  title="Delete"
                                   className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 text-rose-400 transition-all"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
@@ -3658,17 +5298,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 )}
 
                 <p className="text-[11px] text-[#9da4b8] leading-relaxed">
-                  💡 <strong>প্রতিটি নতুন ছবিতে আলাদা লিংক:</strong> নতুন ছবি সিলেক্ট বা আপলোড করলেই অটোমেটিক একটি ইউনিক <code className="text-[#00d2ff]">/s/...</code> লিংক তৈরি হবে। লাইভ সার্ভারে সাথে সাথেই কাজ করবে; আর <code className="text-white">suzika-call-pic.web.app</code>-এ সব নতুন লিংকের প্রিভিউ সক্রিয় করতে চাইলে একবার <code className="text-[#00d2ff]">npm run build &amp;&amp; firebase deploy --only hosting</code> চালান।
+                  💡 <strong>Unique Link per Image:</strong> Selecting or uploading a new image automatically creates a unique <code className="text-[#00d2ff]">/s/...</code> link. Works immediately on the live server; to activate new static previews on <code className="text-white">suzika-call-pic.web.app</code>, run <code className="text-[#00d2ff]">npm run build &amp;&amp; firebase deploy --only hosting</code>.
                 </p>
               </div>
 
-              {/* Public App Share Link (জিমেইল ছাড়া সরাসরি শেয়ার লিংক) */}
+              {/* Public App Share Link */}
               <div className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#00d2ff]/40 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <Share2 className="w-4 h-4 text-[#00d2ff]" />
                     <label className="text-xs font-bold text-white block">
-                      Public Share Link (ইউজারদের শেয়ার করার লিংক)
+                      Public Share Link
                     </label>
                   </div>
                   <button
@@ -3684,7 +5324,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     }}
                     className="px-2.5 py-1 rounded-lg bg-[#00d2ff]/20 text-[#00d2ff] hover:bg-[#00d2ff]/30 text-[11px] font-bold border border-[#00d2ff]/40 transition-all active:scale-95"
                   >
-                    ✓ পাবলিক শেয়ার লিংক বসান (Use Public Live URL)
+                    ✓ Use Public Live URL
                   </button>
                 </div>
 
@@ -3694,7 +5334,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     value={tempBanner.customShareUrl || ''}
                     onChange={(e) => setTempBanner({ ...tempBanner, customShareUrl: e.target.value })}
                     className="flex-1 bg-[#111522] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-[#00d2ff] font-mono"
-                    placeholder="https://... (বা উপরের বাটনে চাপ দিয়ে বর্তমান লিংক নিন)"
+                    placeholder="https://... (or click the button above to use current URL)"
                   />
                   {tempBanner.customShareUrl && (
                     <a
@@ -3703,15 +5343,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       rel="noreferrer"
                       className="px-3 py-2 rounded-xl bg-[#1b223c] text-[#00d2ff] text-xs font-bold border border-[#00d2ff]/30 hover:bg-[#252f52] transition-colors shrink-0"
                     >
-                      পরীক্ষা করুন
+                      Test Link
                     </a>
                   )}
                 </div>
 
                 <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200/90 space-y-1 leading-relaxed">
-                  <strong className="text-amber-300 block">💡 ইমু/হোয়াটসঅ্যাপে লিংক শেয়ারে প্রিভিউ ছবি দেখানোর নিয়ম:</strong>
+                  <strong className="text-amber-300 block">💡 How IMO / WhatsApp Link Preview Cards Work:</strong>
                   <p>
-                    AI Studio-এর প্রিভিউ লিংক (<code className="text-white">ais-pre-...run.app</code>) সরাসরি পেস্ট করলে Google প্রাইভেসি গেটওয়ে বাইরে থেকে আসা বটকে আটকে <strong>&quot;Cookie check&quot;</strong> দেখায়। পাবলিক ডোমেইনে (যেমন <code className="text-white">suzika-call-pic.web.app</code>) অথবা অ্যাপের <strong>Share / ছবিসহ শেয়ার করুন</strong> বাটনে সরাসরি প্রিভিউ ছবি দেখাবে।
+                    Pasting private AI Studio preview URLs (<code className="text-white">ais-pre-...run.app</code>) triggers a Google privacy &quot;Cookie check&quot; for external bots. Use your public domain (like <code className="text-white">suzika-call-pic.web.app</code>) or the in-app <strong>Share</strong> buttons so IMO/WhatsApp renders the full preview image card.
                   </p>
                 </div>
               </div>
@@ -3736,7 +5376,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       }}
                       className="px-2.5 py-1 rounded-full bg-[#ff35bb]/20 hover:bg-[#ff35bb]/35 border border-[#ff35bb]/40 text-[#ff8ce4] text-[10px] font-bold transition-all"
                     >
-                      পপআপ প্রিভিউ দেখুন
+                      Preview Popup
                     </button>
                   )}
                   <span className="px-2 py-0.5 rounded-full bg-[#00d2ff]/15 border border-[#00d2ff]/30 text-[#00d2ff] text-[10px] font-bold">
@@ -3746,14 +5386,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               </div>
 
               <p className="text-[11px] text-[#9da4b8]">
-                ওয়েবসাইট ভিজিট করার <strong>৪ সেকেন্ড পর</strong> সব ওয়েব ও মোবাইল ব্যবহারকারী এই প্রিমিয়াম APK / অ্যাপ ডাউনলোড পপআপ দেখবেন। এখান থেকে সেভ করার সাথে সাথেই সবার স্ক্রিনে আপডেট হয়ে যাবে।
+                Web and mobile visitors see this APK / App install popup <strong>4 seconds</strong> after opening the site. Saving here updates every user&apos;s screen immediately.
               </p>
 
               {/* Enable/Disable + Repeat Cooldown */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>
                   <label className="block text-[11px] text-[#9da4b8] font-bold mb-1">
-                    APK পপআপ চালু / বন্ধ (Enable / Disable):
+                    APK Popup Status (Enable / Disable):
                   </label>
                   <button
                     type="button"
@@ -3764,23 +5404,23 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         : 'bg-[#161a2b] text-[#9da4b8] border-[#252a3d]'
                     }`}
                   >
-                    {tempBanner.showInstallPopup !== false ? '✓ চালু আছে (ওয়েব ভিজিটরে ৪ সেকেন্ড পর দেখাবে)' : '✕ বন্ধ আছে'}
+                    {tempBanner.showInstallPopup !== false ? '✓ Enabled (Shown after 4s)' : '✕ Disabled'}
                   </button>
                 </div>
 
                 <div>
                   <label className="block text-[11px] text-[#9da4b8] font-bold mb-1">
-                    পুনরায় পপআপ দেখানোর বিরতি (Repeat Cooldown):
+                    Repeat Cooldown:
                   </label>
                   <select
                     value={typeof tempBanner.apkPopupCooldownDays === 'number' ? tempBanner.apkPopupCooldownDays : 7}
                     onChange={(e) => setTempBanner({ ...tempBanner, apkPopupCooldownDays: Number(e.target.value) })}
                     className="w-full bg-[#111522] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white"
                   >
-                    <option value={7}>৭ দিন পর আবার দেখাবে (প্রস্তাবিত)</option>
-                    <option value={3}>৩ দিন পর আবার দেখাবে</option>
-                    <option value={1}>১ দিন পর আবার দেখাবে</option>
-                    <option value={0}>শুধু একবার দেখাবে (Later করলে আর দেখাবে না)</option>
+                    <option value={7}>Show again after 7 days (Recommended)</option>
+                    <option value={3}>Show again after 3 days</option>
+                    <option value={1}>Show again after 1 day</option>
+                    <option value={0}>Show once only (hide if dismissed)</option>
                   </select>
                 </div>
               </div>
@@ -3789,7 +5429,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               <div className="space-y-2 pt-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="text-[11px] font-bold text-[#00d2ff]">
-                    বাস্তব APK Download Link অথবা সরাসরি .apk ফাইল আপলোড:
+                    Direct APK Download Link or Upload .apk File:
                   </label>
                   <input
                     ref={apkFileInputRef}
@@ -3805,7 +5445,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-[#00d2ff] to-[#8b4dff] hover:brightness-110 text-white text-[11px] font-bold flex items-center gap-1.5 shadow-md disabled:opacity-60 transition-all"
                   >
                     <Upload className="w-3.5 h-3.5" />
-                    <span>{isUploadingApk ? 'আপলোড হচ্ছে...' : 'সরাসরি .apk ফাইল আপলোড করুন'}</span>
+                    <span>{isUploadingApk ? 'Uploading...' : 'Upload .apk File'}</span>
                   </button>
                 </div>
 
@@ -3815,7 +5455,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     value={tempBanner.mobileAppInstallUrl || ''}
                     onChange={(e) => setTempBanner({ ...tempBanner, mobileAppInstallUrl: e.target.value })}
                     className="flex-1 bg-[#111522] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-[#00d2ff] font-mono"
-                    placeholder="https://.../suzika-call-pic.apk অথবা Google Drive / GitHub Direct Link"
+                    placeholder="https://.../suzika-call-pic.apk or Google Drive / GitHub Direct Link"
                   />
                   {isValidRealApkUrl(tempBanner.mobileAppInstallUrl) && (
                     <button
@@ -3827,11 +5467,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         soundFX.playSuccess();
                         setTimeout(() => setCopiedApkLink(false), 2000);
                       }}
-                      title="Direct APK Download Link কপি করুন"
+                      title="Copy Direct APK Download Link"
                       className="px-2.5 py-2 rounded-xl bg-[#192038] hover:bg-[#232d50] border border-[#2d3659] text-[#00d2ff] text-[11px] font-bold flex items-center gap-1 shrink-0"
                     >
                       {copiedApkLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedApkLink ? 'কপি' : 'Copy'}</span>
+                      <span>{copiedApkLink ? 'Copied' : 'Copy'}</span>
                     </button>
                   )}
                 </div>
@@ -3840,18 +5480,18 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 {isSameOriginLocalApkUrl(tempBanner.mobileAppInstallUrl) && apkHealthStatus.checked && (
                   <p className={`text-[11px] font-semibold ${apkHealthStatus.exists ? 'text-emerald-400' : 'text-amber-300'}`}>
                     {apkHealthStatus.exists
-                      ? `✓ সার্ভারে APK ফাইল যাচাই করা হয়েছে (${(apkHealthStatus.sizeBytes / (1024 * 1024)).toFixed(2)} MB) — ইউজাররা ১-ক্লিকে সরাসরি ডাউনলোড ও ইনস্টল করতে পারবে।`
-                      : '⚠ এই নামের APK ফাইলটি সার্ভারে পাওয়া যায়নি। অনুগ্রহ করে পুনরায় .apk আপলোড করুন অথবা Google Drive / GitHub লিংক দিন (খালি রাখলে ১-ক্লিক Web App ইনস্টল কাজ করবে)।'}
+                      ? `✓ APK verified on server (${(apkHealthStatus.sizeBytes / (1024 * 1024)).toFixed(2)} MB) — Users can download and install in 1 click.`
+                      : '⚠ APK file not found on server. Please re-upload the .apk file or enter a Google Drive / GitHub link (1-click Web App PWA install still works if left empty).'}
                   </p>
                 )}
                 {!isSameOriginLocalApkUrl(tempBanner.mobileAppInstallUrl) && isValidRealApkUrl(tempBanner.mobileAppInstallUrl) && (
                   <p className="text-[11px] text-emerald-400/90 font-medium">
-                    ✓ এক্সটার্নাল APK লিংক যুক্ত আছে (Google Drive / Dropbox লিংক অটোমেটিক ডাইরেক্ট ডাউনলোডে রূপান্তর হবে)।
+                    ✓ External APK link configured (Google Drive / Dropbox links convert to direct downloads automatically).
                   </p>
                 )}
                 {!isValidRealApkUrl(tempBanner.mobileAppInstallUrl) && (
                   <p className="text-[11px] text-[#9da4b8]">
-                    ℹ️ কোনো .apk লিংক না দিলেও ইউজাররা ১-ক্লিকে ফোনের হোমস্ক্রিনে ওয়েব অ্যাপ (PWA) হিসেবে সরাসরি ইনস্টল করতে পারবে।
+                    ℹ️ Even without an .apk link, users can install SUZIKA Call Pic directly to their home screen as a 1-click Web App (PWA).
                   </p>
                 )}
 
@@ -3878,14 +5518,14 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 </div>
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] text-[#9da4b8] font-bold mb-1">
-                    Popup Message (পপআপ মেসেজ):
+                    Popup Message:
                   </label>
                   <textarea
                     rows={2}
                     value={tempBanner.apkPopupMessage || ''}
                     onChange={(e) => setTempBanner({ ...tempBanner, apkPopupMessage: e.target.value })}
                     className="w-full bg-[#111522] border border-[#252a3d] focus:border-[#00d2ff] rounded-xl px-3 py-2 text-xs text-white"
-                    placeholder="আপনার Android ফোনে SUZIKA Call Pic অফিশিয়াল অ্যাপ ইনস্টল করুন..."
+                    placeholder="Install the official SUZIKA Call Pic Android App for the best experience..."
                   />
                 </div>
               </div>
@@ -3893,17 +5533,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               {/* Ad Duration for Unlocking / Seen */}
               <div className="pt-2 border-t border-[#252a3d] text-xs">
                 <label className="block text-[11px] text-[#ff80d5] font-bold mb-1">
-                  🔞 কন্টেন্ট আনলক বিজ্ঞাপন সময়সীমা (Ad Duration):
+                  🔞 Content Unlock Ad Duration:
                 </label>
                 <select
                   value={tempBanner.adDurationSeconds || 30}
                   onChange={(e) => setTempBanner({ ...tempBanner, adDurationSeconds: Number(e.target.value) })}
                   className="w-full bg-[#111522] border border-[#252a3d] focus:border-[#ff35bb] rounded-xl px-3 py-2 text-xs text-white"
                 >
-                  <option value={15}>১৫ সেকেন্ড (দ্রুত আনলক)</option>
-                  <option value={30}>৩০ সেকেন্ড (প্রস্তাবিত / স্ট্যান্ডার্ড)</option>
-                  <option value={45}>৪৫ সেকেন্ড</option>
-                  <option value={60}>৬০ সেকেন্ড / ১ মিনিট</option>
+                  <option value={15}>15 Seconds (Fast Unlock)</option>
+                  <option value={30}>30 Seconds (Recommended / Standard)</option>
+                  <option value={45}>45 Seconds</option>
+                  <option value={60}>60 Seconds / 1 Minute</option>
                 </select>
               </div>
             </div>
@@ -3913,16 +5553,17 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg"
             >
               <Save className="w-4 h-4" />
-              <span>Save & Update Live Settings</span>
+              <span>Save &amp; Update Live Settings</span>
             </button>
 
             {bannerSaveNotice && (
               <div className="p-2.5 rounded-xl bg-emerald-500/20 text-emerald-300 text-xs text-center border border-emerald-500/30 font-bold">
-                ✓ সফলভাবে সেভ হয়েছে এবং সাথে সাথে সকল ইউজারের ডিভাইসে লাইভ আপডেট চলে গেছে!
+                ✓ Settings saved and synced live to all users!
               </div>
             )}
           </div>
         </form>
+        </div>
       )}
 
       {/* SECTION 7: BACKUP & RESTORE */}
@@ -3985,120 +5626,444 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
       {/* SECTION: PRIVATE VIP GALLERIES & COIN RECHARGE MANAGER */}
       {activeSection === 'private' && (
-        <div className="space-y-5 animate-in fade-in">
-          {/* 1. Mobile Banking Numbers (bKash / Nagad / Rocket) */}
-          <div className="p-4 sm:p-5 rounded-3xl bg-[#111522] border border-[#ff35bb]/35 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#252a3d]">
-              <div>
-                <h2 className="font-display font-bold text-base text-white flex items-center gap-2">
-                  <Coins className="w-4 h-4 text-amber-400" />
-                  <span>আপনার পেমেন্ট নম্বর সেটআপ (bKash / Nagad / Rocket)</span>
-                </h2>
-                <p className="text-xs text-[#9da4b8] mt-0.5">
-                  কয়েন রিচার্জ করার সময় ইউজাররা এই নম্বরগুলোতে টাকা পাঠাবে।
-                </p>
+        <div className="space-y-3.5 animate-in fade-in">
+          {/* 1. Compact Global Free Play Control + Payment Toggle */}
+          {(() => {
+            const globalFreeSeconds = getGlobalFreePreviewSeconds(tempBanner);
+            const isFreePreviewOn = globalFreeSeconds > 0 && tempBanner.privateFreePreviewEnabled !== false;
+            const saveGlobalPreview = (seconds: number, enabled?: boolean) => {
+              const cleanSec = Math.max(0, Math.floor(seconds));
+              const nextEnabled = enabled !== undefined ? enabled : cleanSec > 0;
+              const nextConfig: AppBannerConfig = {
+                ...tempBanner,
+                privateFreePreviewEnabled: nextEnabled,
+                privateFreePreviewSeconds: cleanSec,
+              };
+              setTempBanner(nextConfig);
+              onUpdateBannerConfig(nextConfig);
+              soundFX.playSuccess();
+              setFreePreviewSavedNotice(
+                nextEnabled && cleanSec > 0
+                  ? `✓ Global free preview ${cleanSec}s saved`
+                  : '✓ Free preview disabled (0s)'
+              );
+              setTimeout(() => setFreePreviewSavedNotice(null), 3000);
+            };
+
+            return (
+              <div className="p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-extrabold text-white flex items-center gap-1.5">
+                      <Clock className="w-3.5 h-3.5 text-[#00d2ff]" />
+                      <span>Global Free Play:</span>
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        saveGlobalPreview(isFreePreviewOn ? 0 : (globalFreeSeconds > 0 ? globalFreeSeconds : 2), !isFreePreviewOn)
+                      }
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-all ${
+                        isFreePreviewOn
+                          ? 'bg-emerald-500 text-black'
+                          : 'bg-red-500 text-white'
+                      }`}
+                    >
+                      {isFreePreviewOn ? `ON (${globalFreeSeconds}s)` : 'OFF (0s Lock)'}
+                    </button>
+
+                    <select
+                      value={
+                        (FREE_PREVIEW_PRESETS as readonly number[]).includes(globalFreeSeconds)
+                          ? String(globalFreeSeconds)
+                          : 'custom'
+                      }
+                      onChange={(e) => {
+                        if (e.target.value !== 'custom') {
+                          const v = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                          saveGlobalPreview(v, v > 0);
+                        }
+                      }}
+                      className="bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2 py-1 text-[11px] font-bold text-white focus:outline-none focus:border-[#00d2ff]"
+                    >
+                      {FREE_PREVIEW_PRESETS.map((sec) => (
+                        <option key={sec} value={String(sec)}>
+                          {sec === 0 ? '0s (No Free)' : `${sec} seconds`}
+                        </option>
+                      ))}
+                      {!(FREE_PREVIEW_PRESETS as readonly number[]).includes(globalFreeSeconds) && (
+                        <option value="custom">{globalFreeSeconds}s (Custom)</option>
+                      )}
+                    </select>
+
+                    <div className="flex items-center gap-1 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2 py-0.5">
+                      <input
+                        type="number"
+                        min={0}
+                        max={600}
+                        value={tempBanner.privateFreePreviewEnabled === false ? 0 : (tempBanner.privateFreePreviewSeconds ?? 2)}
+                        onChange={(e) => {
+                          const val = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                          setTempBanner({
+                            ...tempBanner,
+                            privateFreePreviewEnabled: val > 0,
+                            privateFreePreviewSeconds: val,
+                          });
+                        }}
+                        className="w-12 bg-transparent text-[11px] text-white font-mono text-center focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          saveGlobalPreview(
+                            tempBanner.privateFreePreviewEnabled === false
+                              ? 0
+                              : tempBanner.privateFreePreviewSeconds ?? 2
+                          )
+                        }
+                        className="px-2 py-0.5 rounded bg-[#00d2ff] text-black text-[10px] font-black"
+                      >
+                        Save
+                      </button>
+                    </div>
+
+                    {onApplyGlobalFreePreviewToAll && (
+                      <button
+                        type="button"
+                        disabled={isApplyingAllPreview || privateVideos.length === 0}
+                        onClick={async () => {
+                          setIsApplyingAllPreview(true);
+                          try {
+                            await onApplyGlobalFreePreviewToAll(globalFreeSeconds);
+                            soundFX.playSuccess();
+                            setFreePreviewSavedNotice(`✓ Set ${globalFreeSeconds}s on all ${privateVideos.length} videos!`);
+                            setTimeout(() => setFreePreviewSavedNotice(null), 3000);
+                          } finally {
+                            setIsApplyingAllPreview(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/35 border border-amber-400/40 text-amber-300 text-[11px] font-bold disabled:opacity-50"
+                      >
+                        {isApplyingAllPreview ? 'Syncing...' : `Apply to All (${globalFreeSeconds}s)`}
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {freePreviewSavedNotice && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-bold">
+                        {freePreviewSavedNotice}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        const nextBanner: AppBannerConfig = {
+                          ...tempBanner,
+                          hidePaymentNumbers: !Boolean(tempBanner.hidePaymentNumbers),
+                        };
+                        setTempBanner(nextBanner);
+                        onUpdateBannerConfig(nextBanner);
+                        setPaymentNumbersSaved(true);
+                        setTimeout(() => setPaymentNumbersSaved(false), 2000);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer ${
+                        tempBanner.hidePaymentNumbers
+                          ? 'bg-amber-500/20 border-amber-400/50 text-amber-200 hover:bg-amber-500/30'
+                          : 'bg-[#151a2d] border-[#252a3d] text-[#9da4b8] hover:text-white'
+                      }`}
+                      title="When ON, payment numbers are hidden from users until they send a request and you approve it"
+                    >
+                      {tempBanner.hidePaymentNumbers ? (
+                        <EyeOff className="w-3 h-3 text-amber-300" />
+                      ) : (
+                        <Eye className="w-3 h-3 text-emerald-400" />
+                      )}
+                      <span>
+                        {tempBanner.hidePaymentNumbers ? 'Numbers: Hidden (Request Only)' : 'Numbers: Visible'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        setShowPrivatePaymentSettings((v) => !v);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#151a2d] hover:bg-[#1e2540] border border-[#252a3d] text-[11px] font-bold text-[#ff8ce4] flex items-center gap-1"
+                    >
+                      <Coins className="w-3 h-3 text-amber-400" />
+                      <span>{showPrivatePaymentSettings ? 'Hide Payment Setup' : 'Payment Numbers Setup'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Collapsible Payment Numbers Row */}
+                {showPrivatePaymentSettings && (
+                  <div className="pt-2.5 border-t border-[#252a3d] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0b0e18] border border-[#252a3d]">
+                      <div>
+                        <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-300" />
+                          <span>Hide Payment Numbers from Users (Request-to-Unlock Mode)</span>
+                        </div>
+                        <p className="text-[11px] text-[#9da4b8]">
+                          When enabled, users must send a Payment Number Request before seeing your bKash, Nagad, or Rocket number.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          const nextBanner: AppBannerConfig = {
+                            ...tempBanner,
+                            hidePaymentNumbers: !Boolean(tempBanner.hidePaymentNumbers),
+                          };
+                          setTempBanner(nextBanner);
+                          onUpdateBannerConfig(nextBanner);
+                          setPaymentNumbersSaved(true);
+                          setTimeout(() => setPaymentNumbersSaved(false), 2000);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-black border transition-colors cursor-pointer shrink-0 ${
+                          tempBanner.hidePaymentNumbers
+                            ? 'bg-amber-500 text-black border-amber-300'
+                            : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d] hover:text-white'
+                        }`}
+                      >
+                        {tempBanner.hidePaymentNumbers ? 'Hidden: ON' : 'Hidden: OFF'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 items-end">
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#ff6eb2] mb-1">bKash</label>
+                        <input
+                          type="tel"
+                          value={tempBanner.bkashNumber ?? ''}
+                          onChange={(e) => setTempBanner({ ...tempBanner, bkashNumber: e.target.value })}
+                          placeholder="01XXXXXXXXX"
+                          className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#fdba74] mb-1">Nagad</label>
+                        <input
+                          type="tel"
+                          value={tempBanner.nagadNumber ?? ''}
+                          onChange={(e) => setTempBanner({ ...tempBanner, nagadNumber: e.target.value })}
+                          placeholder="01XXXXXXXXX"
+                          className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-[#d8b4fe] mb-1">Rocket</label>
+                        <input
+                          type="tel"
+                          value={tempBanner.rocketNumber ?? ''}
+                          onChange={(e) => setTempBanner({ ...tempBanner, rocketNumber: e.target.value })}
+                          placeholder="01XXXXXXXXX"
+                          className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-amber-300 mb-1">Default Coins</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={tempBanner.defaultPrivateVideoCoins ?? 50}
+                          onChange={(e) =>
+                            setTempBanner({ ...tempBanner, defaultPrivateVideoCoins: Math.max(1, Number(e.target.value) || 50) })
+                          }
+                          className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5 text-xs text-white font-mono focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          soundFX.playSuccess();
+                          onUpdateBannerConfig(tempBanner);
+                          setPaymentNumbersSaved(true);
+                          setTimeout(() => setPaymentNumbersSaved(false), 2500);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold flex items-center justify-center gap-1"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{paymentNumbersSaved ? '✓ Saved!' : 'Save'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
-              {paymentNumbersSaved && (
-                <span className="px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-bold">
-                  ✓ নম্বর সেভ হয়েছে!
-                </span>
-              )}
+            );
+          })()}
+
+          {/* 1B. Payment Number Requests (Shown when users request a hidden bKash/Nagad/Rocket number) */}
+          {paymentNumberRequests.length === 0 ? (
+            <div className="px-3.5 py-2 rounded-2xl bg-[#111522] border border-[#252a3d] flex items-center justify-between text-xs text-[#9da4b8]">
+              <span className="flex items-center gap-1.5 font-bold text-white">
+                <Phone className="w-3.5 h-3.5 text-[#00d2ff]" />
+                <span>Payment Number Requests (0)</span>
+              </span>
+              <span className="text-[11px]">
+                {tempBanner.hidePaymentNumbers ? 'Hidden mode active — waiting for requests' : 'Numbers are currently public'}
+              </span>
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-[#ff6eb2] mb-1">bKash Number (বিকাশ)</label>
-                <input
-                  type="tel"
-                  value={tempBanner.bkashNumber ?? ''}
-                  onChange={(e) => setTempBanner({ ...tempBanner, bkashNumber: e.target.value })}
-                  placeholder="01XXXXXXXXX"
-                  className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#e2136e] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-[#fdba74] mb-1">Nagad Number (নগদ)</label>
-                <input
-                  type="tel"
-                  value={tempBanner.nagadNumber ?? ''}
-                  onChange={(e) => setTempBanner({ ...tempBanner, nagadNumber: e.target.value })}
-                  placeholder="01XXXXXXXXX"
-                  className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#f6921e] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-[#d8b4fe] mb-1">Rocket Number (রকেট)</label>
-                <input
-                  type="tel"
-                  value={tempBanner.rocketNumber ?? ''}
-                  onChange={(e) => setTempBanner({ ...tempBanner, rocketNumber: e.target.value })}
-                  placeholder="01XXXXXXXXX"
-                  className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-[#8c3494] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-amber-300 mb-1">ডিফল্ট ভিডিও কয়েন</label>
-                <input
-                  type="number"
-                  min={1}
-                  value={tempBanner.defaultPrivateVideoCoins ?? 50}
-                  onChange={(e) =>
-                    setTempBanner({ ...tempBanner, defaultPrivateVideoCoins: Math.max(1, Number(e.target.value) || 50) })
-                  }
-                  className="w-full bg-[#0b0e18] border border-[#252a3d] focus:border-amber-400 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                soundFX.playSuccess();
-                onUpdateBannerConfig(tempBanner);
-                setPaymentNumbersSaved(true);
-                setTimeout(() => setPaymentNumbersSaved(false), 3000);
-              }}
-              className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold flex items-center gap-1.5 shadow-md active:scale-95 transition-all"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>পেমেন্ট নম্বর সেভ করুন</span>
-            </button>
-          </div>
-
-          {/* 2. Coin Recharge Requests Queue */}
-          <div className="p-4 sm:p-5 rounded-3xl bg-[#111522] border border-[#252a3d] space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-[#252a3d]">
-              <div>
-                <h3 className="font-display font-bold text-base text-white flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-amber-400" />
-                  <span>কয়েন রিচার্জ রিকোয়েস্ট ({coinRechargeRequests.length})</span>
+          ) : (
+            <div className="p-3.5 rounded-2xl bg-[#111522] border border-[#00d2ff]/35 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-xs text-white flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-[#00d2ff]" />
+                  <span>Payment Number Requests ({paymentNumberRequests.length})</span>
                 </h3>
-                <p className="text-xs text-[#9da4b8]">
-                  ইউজাররা bKash / Nagad / Rocket-এ টাকা পাঠিয়ে TrxID দিলে এখানে দেখতে পাবেন। Approve করলেই ইউজার কয়েন পাবে।
-                </p>
+                {pendingNumberRequestCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-[#00d2ff]/20 border border-[#00d2ff]/40 text-[#7ce7ff] text-[10px] font-bold">
+                    {pendingNumberRequestCount} Pending
+                  </span>
+                )}
               </div>
-              {pendingRechargeCount > 0 && (
-                <span className="px-2.5 py-1 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-bold">
-                  {pendingRechargeCount} Pending
-                </span>
-              )}
-            </div>
 
-            {coinRechargeRequests.length === 0 ? (
-              <div className="p-6 rounded-2xl bg-[#0b0e18] border border-[#252a3d] text-center text-xs text-[#9da4b8]">
-                এখনো কোনো কয়েন রিচার্জ রিকোয়েস্ট আসেনি।
+              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                {paymentNumberRequests.map((req) => {
+                  const defaultNumForMethod =
+                    req.method === 'bkash'
+                      ? (tempBanner.bkashNumber || '').trim()
+                      : req.method === 'nagad'
+                      ? (tempBanner.nagadNumber || '').trim()
+                      : (tempBanner.rocketNumber || '').trim();
+                  const draftNum =
+                    customNumDrafts[req.id] !== undefined ? customNumDrafts[req.id] : defaultNumForMethod;
+                  const feedback = numReqFeedback?.id === req.id ? numReqFeedback : null;
+
+                  return (
+                    <div
+                      key={req.id}
+                      className="p-2.5 rounded-xl bg-[#0b0e18] border border-[#252a3d] flex flex-col gap-2"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <span className="font-bold text-white">{req.userName}</span>
+                            <span className="font-mono text-emerald-300 text-[11px]">{req.userPhone}</span>
+                            <span className="px-1.5 py-0.5 rounded bg-[#ff35bb]/20 text-[#ff8ce4] text-[10px] font-black uppercase">
+                              {req.method}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-400/15 text-amber-300 text-[10px] font-bold">
+                              {req.coins} Coins (৳{req.amountBdt})
+                            </span>
+                            <span className="text-[10px] text-[#9da4b8]">{req.createdAt}</span>
+                          </div>
+                        </div>
+
+                        {req.status === 'pending' ? (
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <input
+                              type="tel"
+                              value={draftNum}
+                              onChange={(e) =>
+                                setCustomNumDrafts((prev) => ({ ...prev, [req.id]: e.target.value }))
+                              }
+                              placeholder={`Enter ${req.method.toUpperCase()} #`}
+                              className="w-32 bg-[#111522] border border-[#252a3d] focus:border-[#00d2ff] rounded-lg px-2 py-1 text-[11px] text-white font-mono focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await onApprovePaymentNumberRequest?.(req, draftNum);
+                                if (res && !res.ok) {
+                                  soundFX.playPop();
+                                  setNumReqFeedback({
+                                    id: req.id,
+                                    text: res.error || 'Enter a valid payment number first.',
+                                    isError: true,
+                                  });
+                                } else {
+                                  soundFX.playSuccess();
+                                  setNumReqFeedback({
+                                    id: req.id,
+                                    text: `Sent ${draftNum} to user`,
+                                  });
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-black text-[11px] font-black cursor-pointer"
+                            >
+                              Send Number
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                soundFX.playPop();
+                                onRejectPaymentNumberRequest?.(req);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-red-500/20 text-red-300 border border-red-500/40 text-[11px] font-bold cursor-pointer"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-2 shrink-0">
+                            {req.status === 'approved' && req.approvedNumber && (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-mono text-[11px] font-bold">
+                                Sent: {req.approvedNumber}
+                              </span>
+                            )}
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                req.status === 'approved' ? 'text-emerald-300' : 'text-red-300'
+                              }`}
+                            >
+                              {req.status === 'approved' ? 'Approved ✓' : 'Rejected'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {feedback && (
+                        <div
+                          className={`text-[11px] ${
+                            feedback.isError ? 'text-red-300' : 'text-emerald-300'
+                          }`}
+                        >
+                          {feedback.text}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
-            ) : (
-              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+            </div>
+          )}
+
+          {/* 2. Compact Coin Recharge Requests (Slim 1-line when empty, full queue when active) */}
+          {coinRechargeRequests.length === 0 ? (
+            <div className="px-3.5 py-2 rounded-2xl bg-[#111522] border border-[#252a3d] flex items-center justify-between text-xs text-[#9da4b8]">
+              <span className="flex items-center gap-1.5 font-bold text-white">
+                <Coins className="w-3.5 h-3.5 text-amber-400" />
+                <span>Coin Recharge Requests (0)</span>
+              </span>
+              <span className="text-[11px]">No requests yet</span>
+            </div>
+          ) : (
+            <div className="p-3.5 rounded-2xl bg-[#111522] border border-[#252a3d] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-xs text-white flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Coin Recharge Requests ({coinRechargeRequests.length})</span>
+                </h3>
+                {pendingRechargeCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+                    {pendingRechargeCount} Pending
+                  </span>
+                )}
+              </div>
+
+              <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
                 {coinRechargeRequests.map((req) => (
                   <div
                     key={req.id}
-                    className="p-3.5 rounded-2xl bg-[#0b0e18] border border-[#252a3d] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    className="p-2.5 rounded-xl bg-[#0b0e18] border border-[#252a3d] flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                   >
-                    <div className="flex items-start gap-3 min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0">
                       {req.screenshotUrl && (
                         <button
                           type="button"
@@ -4106,39 +6071,25 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             soundFX.playPop();
                             setRechargeScreenshotPreview(req.screenshotUrl || null);
                           }}
-                          className="relative group shrink-0 rounded-xl overflow-hidden border border-[#00d2ff]/50 hover:border-[#ff35bb] transition-colors cursor-pointer"
-                          title="স্ক্রিনশট বড় করে দেখুন"
+                          className="shrink-0 rounded-lg overflow-hidden border border-[#00d2ff]/40 cursor-pointer"
+                          title="View Screenshot"
                         >
-                          <img
-                            src={req.screenshotUrl}
-                            alt="Payment Screenshot"
-                            className="w-14 h-14 object-cover"
-                          />
-                          <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-                            <Eye className="w-4 h-4 text-white" />
-                          </span>
+                          <img src={req.screenshotUrl} alt="Proof" className="w-10 h-10 object-cover" />
                         </button>
                       )}
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-bold text-sm text-white">{req.userName}</span>
-                          <span className="text-xs font-mono text-emerald-300">{req.userPhone}</span>
-                          <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 text-[10px] font-black">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                          <span className="font-bold text-white">{req.userName}</span>
+                          <span className="font-mono text-emerald-300 text-[11px]">{req.userPhone}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300 text-[10px] font-black">
                             +{req.coins} Coins (৳{req.amountBdt})
                           </span>
-                          <span className="px-2 py-0.5 rounded-full bg-[#ff35bb]/20 text-[#ff8ce4] text-[10px] font-bold uppercase">
-                            {req.method}
-                          </span>
+                          <span className="text-[10px] text-[#00d2ff] font-mono">Trx: {req.trxId}</span>
                         </div>
-                        <div className="text-xs text-[#9da4b8] font-mono">
-                          Proof/TrxID: <span className="text-[#00d2ff] font-bold">{req.trxId}</span>
-                          {req.senderNumber ? ` · Sender: ${req.senderNumber}` : ''} · To: {req.targetNumber}
-                        </div>
-                        <div className="text-[10px] text-[#7c849c]">{req.createdAt}</div>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-1.5 shrink-0">
                       {req.status === 'pending' ? (
                         <>
                           <button
@@ -4147,10 +6098,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                               soundFX.playSuccess();
                               onApproveRechargeRequest?.(req);
                             }}
-                            className="px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-black flex items-center gap-1 transition-colors"
+                            className="px-2.5 py-1 rounded-lg bg-emerald-500 text-black text-[11px] font-black"
                           >
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Approve &amp; Add Coins</span>
+                            Approve
                           </button>
                           <button
                             type="button"
@@ -4158,39 +6108,26 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                               soundFX.playPop();
                               onRejectRechargeRequest?.(req);
                             }}
-                            className="px-3 py-2 rounded-xl bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-500/40 text-xs font-bold flex items-center gap-1 transition-colors"
+                            className="px-2.5 py-1 rounded-lg bg-red-500/20 text-red-300 border border-red-500/40 text-[11px] font-bold"
                           >
-                            <XCircle className="w-3.5 h-3.5" />
-                            <span>Reject</span>
+                            Reject
                           </button>
                         </>
                       ) : (
                         <span
-                          className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 ${
-                            req.status === 'approved'
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                              : 'bg-red-500/20 text-red-300 border border-red-500/40'
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            req.status === 'approved' ? 'text-emerald-300' : 'text-red-300'
                           }`}
                         >
-                          {req.status === 'approved' ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Approved ✓</span>
-                            </>
-                          ) : (
-                            <>
-                              <XCircle className="w-3.5 h-3.5" />
-                              <span>Rejected</span>
-                            </>
-                          )}
+                          {req.status === 'approved' ? 'Approved ✓' : 'Rejected'}
                         </span>
                       )}
                     </div>
                   </div>
                 ))}
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
           {rechargeScreenshotPreview && (
             <div
@@ -4202,7 +6139,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="relative max-w-md w-full bg-[#111522] border border-[#252a3d] rounded-2xl p-3 space-y-2"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white">পেমেন্ট স্ক্রিনশট</span>
+                  <span className="text-xs font-bold text-white">Payment Screenshot</span>
                   <button
                     type="button"
                     onClick={() => setRechargeScreenshotPreview(null)}
@@ -4221,568 +6158,644 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             </div>
           )}
 
-          {/* 3. Upload Private Videos (All Select / Batch + Multi-Gallery) or Promote Existing Videos */}
-          <div className="p-4 sm:p-5 rounded-3xl bg-[#111522] border border-[#ff35bb]/35 space-y-4">
-            <div className="pb-2 border-b border-[#252a3d]">
-              <h3 className="font-display font-bold text-base text-white flex items-center gap-2">
-                <Flame className="w-4 h-4 text-[#ff35bb]" />
-                <span>Private Gallery ভিডিও আপলোড (All Select / Batch Support)</span>
-              </h3>
-              <p className="text-xs text-[#9da4b8]">
-                Ctrl + A চেপে একসাথে সব ভিডিও সিলেক্ট করুন এবং এক বা সবগুলো গ্যালারিতে একসাথে পাবলিশ করুন।
-              </p>
-            </div>
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!onAddPrivateVideo) return;
-
-                const urlLines = privateUrlInput
-                  .split('\n')
-                  .map((l) => l.trim())
-                  .filter((l) => l.startsWith('http://') || l.startsWith('https://'));
-
-                if (privateSelectedFiles.length === 0 && urlLines.length === 0) {
-                  setPrivateUploadStatus('অন্তত একটি ভিডিও ফাইল সিলেক্ট করুন অথবা ভিডিও লিংক দিন।');
-                  return;
-                }
-
-                const targetGalleries =
-                  selectedPrivateGalleries.length > 0 ? selectedPrivateGalleries : (['Global Adult'] as PrivateGalleryName[]);
-                const primaryGallery = targetGalleries[0];
-                const coinCost = Math.max(1, Number(privateCoinPrice) || bannerConfig.defaultPrivateVideoCoins || 50);
-                let nextSlot = privateVideos.reduce((m, v) => Math.max(m, v.slotNumber || 0), 0) + 1;
-                const totalToUpload = privateSelectedFiles.length + urlLines.length;
-                let uploadedCount = 0;
-
-                try {
-                  setIsUploadingPrivateVideo(true);
-                  let failedCount = 0;
-                  let lastErr = '';
-
-                  // 1. Upload selected video files concurrently (4 workers) for maximum speed
-                  if (privateSelectedFiles.length > 0) {
-                    const startFileSlot = nextSlot;
-                    nextSlot += privateSelectedFiles.length;
-                    const CONCURRENCY = Math.min(4, privateSelectedFiles.length);
-                    let nextIdx = 0;
-                    let processedFiles = 0;
-
-                    setPrivateUploadStatus(
-                      `${CONCURRENCY}টি ভিডিও একসাথে দ্রুত ক্লাউডে আপলোড হচ্ছে (মোট ${privateSelectedFiles.length}টি)...`
-                    );
-
-                    const runFileWorker = async () => {
-                      while (true) {
-                        const idx = nextIdx++;
-                        if (idx >= privateSelectedFiles.length) break;
-
-                        const file = privateSelectedFiles[idx];
-                        const currentNum = idx + 1;
-                        const assignedSlot = startFileSlot + idx;
-
-                        try {
-                          const pvId = `priv-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
-                          let finalVideoUrl = '';
-                          let finalThumbUrl = '';
-                          let durationStr = '0:30';
-                          let isCloudChunked = false;
-                          let cloudChunkCount: number | undefined;
-                          let fileSizeBytes: number | undefined;
-
-                          saveLocalVideoBlob(pvId, file).catch(() => {});
-
-                          const metaPromise = extractVideoMeta(file, 900).catch(() => null);
-                          const uploadPromise =
-                            file.size <= MAX_INLINE_VIDEO_BYTES
-                              ? blobToDataUrl(file).then((url) => ({
-                                  url,
-                                  isChunked: false,
-                                  totalChunks: undefined as number | undefined,
-                                  sizeBytes: file.size,
-                                }))
-                              : uploadVideoToFirestoreChunks(
-                                  pvId,
-                                  file,
-                                  file.name,
-                                  (pct, msg) =>
-                                    setPrivateUploadStatus(
-                                      `(${processedFiles}/${totalToUpload} সম্পন্ন) Private #${assignedSlot}: ${msg} (${pct}%)`
-                                    ),
-                                  4
-                                ).then((res) => ({
-                                  url: res.streamUrl,
-                                  isChunked: true,
-                                  totalChunks: res.totalChunks,
-                                  sizeBytes: res.sizeBytes,
-                                }));
-
-                          const [meta, upRes] = await Promise.all([metaPromise, uploadPromise]);
-                          if (meta) {
-                            durationStr = meta.durationStr || '0:30';
-                            finalThumbUrl =
-                              meta.thumbnailUrl && !meta.thumbnailUrl.startsWith('blob:') ? meta.thumbnailUrl : '';
-                          }
-                          finalVideoUrl = upRes.url;
-                          isCloudChunked = upRes.isChunked;
-                          cloudChunkCount = upRes.totalChunks;
-                          fileSizeBytes = upRes.sizeBytes;
-
-                          const cleanFileTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ').trim();
-                          const resolvedTitle =
-                            privateTitle.trim()
-                              ? totalToUpload > 1
-                                ? `${privateTitle.trim()} #${currentNum}`
-                                : privateTitle.trim()
-                              : cleanFileTitle || `${primaryGallery} VIP #${assignedSlot}`;
-
-                          const newPv: PrivateVideoItem = {
-                            id: pvId,
-                            title: resolvedTitle,
-                            gallery: primaryGallery,
-                            galleries: targetGalleries,
-                            videoUrl: finalVideoUrl,
-                            thumbnailUrl: finalThumbUrl,
-                            fallbackGradient: 'linear-gradient(135deg, #ff35bb, #8b4dff)',
-                            duration: durationStr,
-                            coinPrice: coinCost,
-                            views: 1,
-                            likes: 0,
-                            author: 'SUZIKA VIP',
-                            slotNumber: assignedSlot,
-                            createdAt: 'Just now',
-                            createdAtMs: Date.now() + idx,
-                            isCloudChunked,
-                            ...(cloudChunkCount !== undefined ? { cloudChunkCount } : {}),
-                            ...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
-                            videoType: 'direct',
-                          };
-
-                          await onAddPrivateVideo(newPv);
-                          uploadedCount++;
-                        } catch (itemErr: any) {
-                          failedCount++;
-                          lastErr = itemErr?.message || 'ফাইল প্রসেস করা যায়নি';
-                          console.warn(`Private upload file #${currentNum} failed:`, itemErr);
-                        }
-
-                        processedFiles++;
-                        setPrivateUploadStatus(
-                          `${processedFiles}/${privateSelectedFiles.length}টি ভিডিও সম্পন্ন (${uploadedCount}টি সেভ হয়েছে)...`
-                        );
-                      }
-                    };
-
-                    await Promise.all(Array.from({ length: CONCURRENCY }, () => runFileWorker()));
-                  }
-
-                  if (failedCount > 0 && uploadedCount === 0) {
-                    setPrivateUploadStatus(lastErr || 'ভিডিও আপলোড ব্যর্থ হয়েছে।');
-                    return;
-                  }
-
-                  // 2. Upload all pasted URL lines
-                  for (let uIdx = 0; uIdx < urlLines.length; uIdx++) {
-                    const url = urlLines[uIdx];
-                    const currentNum = privateSelectedFiles.length + uIdx + 1;
-                    setPrivateUploadStatus(`ভিডিও লিংক যোগ হচ্ছে (${currentNum}/${totalToUpload})...`);
-                    const pvId = `priv-${Date.now()}-url-${uIdx}-${Math.random().toString(36).slice(2, 6)}`;
-                    const resolvedTitle = privateTitle.trim()
-                      ? totalToUpload > 1
-                        ? `${privateTitle.trim()} #${currentNum}`
-                        : privateTitle.trim()
-                      : `${primaryGallery} VIP #${nextSlot}`;
-
-                    const newPv: PrivateVideoItem = {
-                      id: pvId,
-                      title: resolvedTitle,
-                      gallery: primaryGallery,
-                      galleries: targetGalleries,
-                      videoUrl: url,
-                      thumbnailUrl: '',
-                      fallbackGradient: 'linear-gradient(135deg, #ff35bb, #8b4dff)',
-                      duration: '0:30',
-                      coinPrice: coinCost,
-                      views: 1,
-                      likes: 0,
-                      author: 'SUZIKA VIP',
-                      slotNumber: nextSlot++,
-                      createdAt: 'Just now',
-                      createdAtMs: Date.now() + currentNum,
-                      isCloudChunked: false,
-                      videoType: url.includes('youtu') ? 'youtube' : 'direct',
-                    };
-
-                    await onAddPrivateVideo(newPv);
-                    uploadedCount++;
-                  }
-
-                  soundFX.playSuccess();
-                  setPrivateTitle('');
-                  setPrivateUrlInput('');
-                  setPrivateSelectedFiles([]);
-                  setPrivateUploadStatus(`✓ একসাথে ${uploadedCount}টি প্রাইভেট ভিডিও সফলভাবে পাবলিশ হয়েছে!`);
-                  setTimeout(() => setPrivateUploadStatus(null), 4000);
-                } catch (err: any) {
-                  setPrivateUploadStatus(err?.message || 'আপলোড ব্যর্থ হয়েছে। আবার চেষ্টা করুন।');
-                } finally {
-                  setIsUploadingPrivateVideo(false);
-                }
+          {/* 3. Collapsible Compact Private Video Upload Bar */}
+          <div className="rounded-2xl bg-[#111522] border border-[#ff35bb]/35 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => {
+                soundFX.playPop();
+                setShowPrivateUploadForm((v) => !v);
               }}
-              className="space-y-3"
+              className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-[#161b2e] transition-colors"
             >
-              {/* Multi-Gallery Target Picker with All Select */}
-              <div className="space-y-2 p-3 rounded-2xl bg-[#0b0e18] border border-[#252a3d]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-[#d5cce7]">
-                    কোন কোন প্রাইভেট গ্যালারিতে যাবে? ({selectedPrivateGalleries.length}/{PRIVATE_GALLERIES.length} সিলেক্টেড)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={toggleAllPrivateGalleries}
-                    className={`px-3 py-1 rounded-xl text-[11px] font-black transition-all ${
-                      isAllGalleriesSelected
-                        ? 'bg-emerald-500 text-black'
-                        : 'bg-[#ff35bb]/20 hover:bg-[#ff35bb]/35 text-[#ff8ce4] border border-[#ff35bb]/40'
-                    }`}
-                  >
-                    {isAllGalleriesSelected ? '✓ সব গ্যালারি সিলেক্টেড (All)' : 'সব গ্যালারি সিলেক্ট করুন (All Select)'}
-                  </button>
-                </div>
-
-                <div className="flex flex-wrap gap-1.5">
-                  {PRIVATE_GALLERIES.map((g) => {
-                    const checked = selectedPrivateGalleries.includes(g.id);
-                    return (
-                      <button
-                        key={g.id}
-                        type="button"
-                        onClick={() => toggleOnePrivateGallery(g.id)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 ${
-                          checked
-                            ? 'bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] border-transparent text-white shadow'
-                            : 'bg-[#151a2d] border-[#252a3d] text-[#9da4b8] hover:text-white'
-                        }`}
-                      >
-                        <span>{checked ? '✓' : '+'}</span>
-                        <span>{g.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
+              <div className="flex items-center gap-2">
+                <Plus className="w-4 h-4 text-[#ff35bb]" />
+                <span className="font-bold text-xs text-white">Upload New Private Video (Max 500 MB / Batch)</span>
               </div>
+              <span className="px-2 py-0.5 rounded-lg bg-[#ff35bb]/20 text-[#ff8ce4] text-[10px] font-bold">
+                {showPrivateUploadForm ? 'Close ▲' : 'Upload ▼'}
+              </span>
+            </button>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-bold text-[#d5cce7] mb-1">ভিডিও টাইটেল (ঐচ্ছিক - ফাইলের নাম অটো বসবে)</label>
-                  <input
-                    type="text"
-                    value={privateTitle}
-                    onChange={(e) => setPrivateTitle(e.target.value)}
-                    placeholder="খালি রাখলে প্রতিটি ভিডিওর আসল নাম বসবে"
-                    className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-[#ff35bb]"
-                  />
-                </div>
+            {showPrivateUploadForm && (
+              <div className="p-3.5 pt-2 border-t border-[#252a3d] space-y-3">
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!onAddPrivateVideo) return;
 
-                <div>
-                  <label className="block text-xs font-bold text-[#d5cce7] mb-1">আনলক কয়েন মূল্য (সবার জন্য)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={privateCoinPrice}
-                    onChange={(e) => setPrivateCoinPrice(e.target.value)}
-                    className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-amber-400"
-                  />
-                </div>
-              </div>
+                    const urlLines = privateUrlInput
+                      .split('\n')
+                      .map((l) => l.trim())
+                      .filter((l) => l.startsWith('http://') || l.startsWith('https://'));
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-bold text-[#d5cce7] mb-1">
-                    ডিভাইস থেকে সব ভিডিও একসাথে বাছুন (.mp4 / multiple)
-                  </label>
-                  <input
-                    type="file"
-                    accept="video/*"
-                    multiple
-                    id="admin-private-video-file"
-                    className="hidden"
-                    onChange={(e) => {
-                      const files = e.target.files ? Array.from(e.target.files) : [];
-                      if (files.length > 0) {
-                        setPrivateSelectedFiles((prev) => [...prev, ...files]);
-                      }
-                      e.target.value = '';
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => document.getElementById('admin-private-video-file')?.click()}
-                    className="w-full px-3 py-3 rounded-xl bg-gradient-to-r from-[#ff35bb]/20 to-[#8b4dff]/20 hover:from-[#ff35bb]/30 hover:to-[#8b4dff]/30 border border-dashed border-[#ff35bb]/60 text-xs text-white font-bold flex flex-col items-center justify-center gap-1"
-                  >
-                    <Upload className="w-4 h-4 text-[#ff35bb]" />
-                    <span>
-                      {privateSelectedFiles.length > 0
-                        ? `${privateSelectedFiles.length}টি ভিডিও সিলেক্ট হয়েছে (আরও যোগ করুন)`
-                        : 'একসাথে একাধিক / সব ভিডিও সিলেক্ট করুন'}
-                    </span>
-                    <span className="text-[10px] text-amber-300 font-semibold">Ctrl + A চেপে All Select করতে পারবেন</span>
-                  </button>
-                </div>
+                    if (privateSelectedFiles.length === 0 && urlLines.length === 0) {
+                      setPrivateUploadStatus('Select at least one video file or enter a video URL.');
+                      return;
+                    }
 
-                <div>
-                  <label className="block text-xs font-bold text-[#d5cce7] mb-1">
-                    অথবা একাধিক ভিডিও লিংক (প্রতি লাইনে একটি URL)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={privateUrlInput}
-                    onChange={(e) => setPrivateUrlInput(e.target.value)}
-                    placeholder="https://...mp4&#10;https://youtu.be/..."
-                    className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-[#ff35bb]"
-                  />
-                </div>
-              </div>
-
-              {/* Selected Video Files Queue */}
-              {privateSelectedFiles.length > 0 && (
-                <div className="p-3 rounded-2xl bg-[#0b0e18] border border-[#252a3d] space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-bold text-white">
-                      আপলোডের জন্য নির্বাচিত ভিডিও: <span className="text-[#ff35bb]">{privateSelectedFiles.length}টি</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setPrivateSelectedFiles([])}
-                      className="text-[11px] text-red-400 hover:text-red-300 font-bold"
-                    >
-                      সব মুছুন
-                    </button>
-                  </div>
-                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
-                    {privateSelectedFiles.slice(0, 15).map((f, idx) => (
-                      <div
-                        key={`${f.name}-${idx}`}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#151a2d] text-xs"
-                      >
-                        <span className="truncate text-white">
-                          #{idx + 1} · {f.name}{' '}
-                          <span className="text-[#9da4b8]">({(f.size / (1024 * 1024)).toFixed(1)} MB)</span>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setPrivateSelectedFiles((prev) => prev.filter((_, i) => i !== idx))
-                          }
-                          className="text-red-400 hover:text-red-300 shrink-0"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
-                    {privateSelectedFiles.length > 15 && (
-                      <div className="text-center text-[11px] text-[#00d2ff] font-bold py-1">
-                        + আরও {privateSelectedFiles.length - 15}টি ভিডিও সিলেক্ট করা আছে
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {privateUploadStatus && (
-                <div className="p-2.5 rounded-xl bg-[#00d2ff]/15 border border-[#00d2ff]/35 text-[#8ce8ff] text-xs">
-                  {privateUploadStatus}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={isUploadingPrivateVideo}
-                className="w-full sm:w-auto px-6 py-3 rounded-xl bg-gradient-to-r from-[#ff35bb] via-[#8b4dff] to-[#00d2ff] text-white text-xs font-extrabold shadow-lg disabled:opacity-50 flex items-center justify-center gap-2"
-              >
-                <Plus className="w-4 h-4" />
-                <span>
-                  {isUploadingPrivateVideo
-                    ? 'আপলোড হচ্ছে...'
-                    : `সবগুলো (${privateSelectedFiles.length || ''}) প্রাইভেট গ্যালারিতে পাবলিশ করুন`}
-                </span>
-              </button>
-            </form>
-
-            {/* Quick Promote Existing Public Videos with Select All */}
-            {videos.length > 0 && onAddPrivateVideo && (
-              <div className="pt-3 border-t border-[#252a3d] space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-[#d5cce7]">
-                    আগের আপলোড করা ভিডিও থেকে প্রাইভেটে নিন ({selectedPromoteVideoIds.length}/{videos.length}):
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      soundFX.playPop();
-                      if (selectedPromoteVideoIds.length === videos.length) {
-                        setSelectedPromoteVideoIds([]);
-                      } else {
-                        setSelectedPromoteVideoIds(videos.map((v) => v.id));
-                      }
-                    }}
-                    className="px-3 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/35 text-amber-300 border border-amber-400/40 text-[11px] font-bold"
-                  >
-                    {selectedPromoteVideoIds.length === videos.length ? 'সব বাদ দিন' : 'সবগুলো সিলেক্ট করুন (All Select)'}
-                  </button>
-                </div>
-
-                <div className="max-h-36 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-1">
-                  {videos.map((v) => {
-                    const isChecked = selectedPromoteVideoIds.includes(v.id);
-                    return (
-                      <label
-                        key={v.id}
-                        className={`flex items-center gap-2 p-2 rounded-xl border text-xs cursor-pointer transition-all ${
-                          isChecked
-                            ? 'bg-[#ff35bb]/15 border-[#ff35bb] text-white'
-                            : 'bg-[#0b0e18] border-[#252a3d] text-[#9da4b8]'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => {
-                            setSelectedPromoteVideoIds((prev) =>
-                              prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]
-                            );
-                          }}
-                          className="accent-[#ff35bb]"
-                        />
-                        <span className="truncate">
-                          #{v.slotNumber} — {v.title}
-                        </span>
-                      </label>
-                    );
-                  })}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={selectedPromoteVideoIds.length === 0}
-                  onClick={async () => {
                     const targetGalleries =
                       selectedPrivateGalleries.length > 0 ? selectedPrivateGalleries : (['Global Adult'] as PrivateGalleryName[]);
                     const primaryGallery = targetGalleries[0];
+                    const coinCost = Math.max(1, Number(privateCoinPrice) || bannerConfig.defaultPrivateVideoCoins || 50);
                     let nextSlot = privateVideos.reduce((m, v) => Math.max(m, v.slotNumber || 0), 0) + 1;
-                    let added = 0;
+                    const totalToUpload = privateSelectedFiles.length + urlLines.length;
+                    let uploadedCount = 0;
 
-                    for (const vidId of selectedPromoteVideoIds) {
-                      const src = videos.find((v) => v.id === vidId);
-                      if (!src) continue;
-                      await onAddPrivateVideo({
-                        id: `priv-${Date.now()}-${added}`,
-                        title: src.title,
-                        gallery: primaryGallery,
-                        galleries: targetGalleries,
-                        videoUrl: src.videoUrl,
-                        thumbnailUrl: src.thumbnailUrl,
-                        fallbackGradient: src.fallbackGradient,
-                        duration: src.duration,
-                        coinPrice: Math.max(1, Number(privateCoinPrice) || 50),
-                        views: 1,
-                        likes: 0,
-                        author: src.author,
-                        slotNumber: nextSlot++,
-                        createdAt: 'Just now',
-                        createdAtMs: Date.now() + added,
-                        isCloudChunked: src.isCloudChunked,
-                        ...(src.cloudChunkCount !== undefined ? { cloudChunkCount: src.cloudChunkCount } : {}),
-                        ...(src.fileSizeBytes !== undefined ? { fileSizeBytes: src.fileSizeBytes } : {}),
-                        videoType: src.videoType,
-                      });
-                      added++;
+                    try {
+                      setIsUploadingPrivateVideo(true);
+                      let failedCount = 0;
+                      let lastErr = '';
+
+                      if (privateSelectedFiles.length > 0) {
+                        const startFileSlot = nextSlot;
+                        nextSlot += privateSelectedFiles.length;
+                        const CONCURRENCY = Math.min(4, privateSelectedFiles.length);
+                        let nextIdx = 0;
+                        let processedFiles = 0;
+
+                        setPrivateUploadStatus(`Uploading (${privateSelectedFiles.length} files)...`);
+
+                        const runFileWorker = async () => {
+                          while (true) {
+                            const idx = nextIdx++;
+                            if (idx >= privateSelectedFiles.length) break;
+
+                            const file = privateSelectedFiles[idx];
+                            const currentNum = idx + 1;
+                            const assignedSlot = startFileSlot + idx;
+
+                            try {
+                              const pvId = `priv-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+                              let finalVideoUrl = '';
+                              let finalThumbUrl = '';
+                              let durationStr = '0:30';
+                              let isCloudChunked = false;
+                              let cloudChunkCount: number | undefined;
+                              let fileSizeBytes: number | undefined;
+
+                              if (file.size <= 80 * 1024 * 1024) {
+                                saveLocalVideoBlob(pvId, file).catch(() => {});
+                              }
+
+                              const metaPromise = extractVideoMeta(file, 2500).catch(() => null);
+                              const uploadPromise =
+                                file.size <= MAX_INLINE_VIDEO_BYTES
+                                  ? blobToDataUrl(file).then((url) => ({
+                                      url,
+                                      isChunked: false,
+                                      totalChunks: undefined as number | undefined,
+                                      sizeBytes: file.size,
+                                    }))
+                                  : uploadVideoToFirestoreChunks(
+                                      pvId,
+                                      file,
+                                      file.name,
+                                      (pct, msg) =>
+                                        setPrivateUploadStatus(
+                                          `(${processedFiles}/${totalToUpload}) #${assignedSlot}: ${msg} (${pct}%)`
+                                        ),
+                                      6
+                                    ).then((res) => ({
+                                      url: res.streamUrl,
+                                      isChunked: res.totalChunks > 0,
+                                      totalChunks: res.totalChunks > 0 ? res.totalChunks : undefined,
+                                      sizeBytes: res.sizeBytes,
+                                    }));
+
+                              const [meta, upRes] = await Promise.all([metaPromise, uploadPromise]);
+                              if (meta) {
+                                durationStr = meta.durationStr || '0:30';
+                                finalThumbUrl =
+                                  meta.thumbnailUrl && !meta.thumbnailUrl.startsWith('blob:') ? meta.thumbnailUrl : '';
+                              }
+                              finalVideoUrl = upRes.url;
+                              isCloudChunked = upRes.isChunked;
+                              cloudChunkCount = upRes.totalChunks;
+                              fileSizeBytes = upRes.sizeBytes;
+
+                              const cleanFileTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[-_]/g, ' ').trim();
+                              const resolvedTitle =
+                                privateTitle.trim()
+                                  ? totalToUpload > 1
+                                    ? `${privateTitle.trim()} #${currentNum}`
+                                    : privateTitle.trim()
+                                  : cleanFileTitle || `${primaryGallery} VIP #${assignedSlot}`;
+
+                              const customFreeSeconds =
+                                privateFreePreviewDraft !== 'default'
+                                  ? Math.max(0, Math.floor(Number(privateFreePreviewDraft) || 0))
+                                  : undefined;
+
+                              const newPv: PrivateVideoItem = {
+                                id: pvId,
+                                title: resolvedTitle,
+                                gallery: primaryGallery,
+                                galleries: targetGalleries,
+                                videoUrl: finalVideoUrl,
+                                thumbnailUrl: finalThumbUrl,
+                                fallbackGradient: 'linear-gradient(135deg, #ff35bb, #8b4dff)',
+                                duration: durationStr,
+                                coinPrice: coinCost,
+                                ...(customFreeSeconds !== undefined ? { freePreviewSeconds: customFreeSeconds } : {}),
+                                views: 1,
+                                likes: 0,
+                                author: 'SUZIKA VIP',
+                                slotNumber: assignedSlot,
+                                createdAt: 'Just now',
+                                createdAtMs: Date.now() + idx,
+                                isCloudChunked,
+                                ...(cloudChunkCount !== undefined ? { cloudChunkCount } : {}),
+                                ...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
+                                videoType: 'direct',
+                              };
+
+                              await onAddPrivateVideo(newPv);
+                              uploadedCount++;
+                            } catch (itemErr: any) {
+                              failedCount++;
+                              lastErr = itemErr?.message || 'Could not process file';
+                            }
+
+                            processedFiles++;
+                            setPrivateUploadStatus(`${processedFiles}/${privateSelectedFiles.length} completed`);
+                          }
+                        };
+
+                        await Promise.all(Array.from({ length: CONCURRENCY }, () => runFileWorker()));
+                      }
+
+                      if (failedCount > 0 && uploadedCount === 0) {
+                        setPrivateUploadStatus(lastErr || 'Video upload failed.');
+                        return;
+                      }
+
+                      for (let uIdx = 0; uIdx < urlLines.length; uIdx++) {
+                        const url = urlLines[uIdx];
+                        const currentNum = privateSelectedFiles.length + uIdx + 1;
+                        const pvId = `priv-${Date.now()}-url-${uIdx}-${Math.random().toString(36).slice(2, 6)}`;
+                        const resolvedTitle = privateTitle.trim()
+                          ? totalToUpload > 1
+                            ? `${privateTitle.trim()} #${currentNum}`
+                            : privateTitle.trim()
+                          : `${primaryGallery} VIP #${nextSlot}`;
+
+                        const customFreeSeconds =
+                          privateFreePreviewDraft !== 'default'
+                            ? Math.max(0, Math.floor(Number(privateFreePreviewDraft) || 0))
+                            : undefined;
+
+                        const newPv: PrivateVideoItem = {
+                          id: pvId,
+                          title: resolvedTitle,
+                          gallery: primaryGallery,
+                          galleries: targetGalleries,
+                          videoUrl: url,
+                          thumbnailUrl: '',
+                          fallbackGradient: 'linear-gradient(135deg, #ff35bb, #8b4dff)',
+                          duration: '0:30',
+                          coinPrice: coinCost,
+                          ...(customFreeSeconds !== undefined ? { freePreviewSeconds: customFreeSeconds } : {}),
+                          views: 1,
+                          likes: 0,
+                          author: 'SUZIKA VIP',
+                          slotNumber: nextSlot++,
+                          createdAt: 'Just now',
+                          createdAtMs: Date.now() + currentNum,
+                          isCloudChunked: false,
+                          videoType: url.includes('youtu') ? 'youtube' : 'direct',
+                        };
+
+                        await onAddPrivateVideo(newPv);
+                        uploadedCount++;
+                      }
+
+                      soundFX.playSuccess();
+                      setPrivateTitle('');
+                      setPrivateUrlInput('');
+                      setPrivateSelectedFiles([]);
+                      setPrivateUploadStatus(`✓ ${uploadedCount} video(s) published!`);
+                      setTimeout(() => setPrivateUploadStatus(null), 3500);
+                    } catch (err: any) {
+                      setPrivateUploadStatus(err?.message || 'Upload failed.');
+                    } finally {
+                      setIsUploadingPrivateVideo(false);
                     }
-                    soundFX.playSuccess();
-                    setSelectedPromoteVideoIds([]);
-                    setPrivateUploadStatus(`✓ ${added}টি ভিডিও প্রাইভেট গ্যালারিতে যোগ হয়েছে!`);
                   }}
-                  className="px-4 py-2 rounded-xl bg-amber-400 text-black text-xs font-black disabled:opacity-40"
+                  className="space-y-2.5"
                 >
-                  সিলেক্ট করা {selectedPromoteVideoIds.length}টি ভিডিও প্রাইভেটে নিন
-                </button>
+                  {/* Gallery Chips + All Select */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={toggleAllPrivateGalleries}
+                      className={`px-2.5 py-1 rounded-lg text-[10px] font-black ${
+                        isAllGalleriesSelected
+                          ? 'bg-emerald-500 text-black'
+                          : 'bg-[#ff35bb]/20 text-[#ff8ce4] border border-[#ff35bb]/40'
+                      }`}
+                    >
+                      {isAllGalleriesSelected ? '✓ All' : 'All Select'}
+                    </button>
+                    {PRIVATE_GALLERIES.map((g) => {
+                      const checked = selectedPrivateGalleries.includes(g.id);
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => toggleOnePrivateGallery(g.id)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
+                            checked
+                              ? 'bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] border-transparent text-white'
+                              : 'bg-[#0b0e18] border-[#252a3d] text-[#9da4b8]'
+                          }`}
+                        >
+                          {g.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Title, Coin, Free Time Row */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={privateTitle}
+                      onChange={(e) => setPrivateTitle(e.target.value)}
+                      placeholder="Title (uses filename if blank)"
+                      className="bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-[#ff35bb]"
+                    />
+                    <div className="flex items-center gap-1.5 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5">
+                      <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="text-[11px] text-[#9da4b8]">Coin:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={privateCoinPrice}
+                        onChange={(e) => setPrivateCoinPrice(e.target.value)}
+                        className="w-full bg-transparent text-xs text-amber-300 font-mono font-bold focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2.5 py-1.5">
+                      <Clock className="w-3.5 h-3.5 text-[#00d2ff] shrink-0" />
+                      <span className="text-[11px] text-[#9da4b8]">Free:</span>
+                      <select
+                        value={privateFreePreviewDraft}
+                        onChange={(e) => setPrivateFreePreviewDraft(e.target.value)}
+                        className="w-full bg-transparent text-xs text-white font-bold focus:outline-none"
+                      >
+                        <option value="default" className="bg-[#0b0e18]">
+                          Global ({getGlobalFreePreviewSeconds(tempBanner)}s)
+                        </option>
+                        {FREE_PREVIEW_PRESETS.map((sec) => (
+                          <option key={sec} value={String(sec)} className="bg-[#0b0e18]">
+                            {sec === 0 ? '0s (Lock)' : `${sec}s`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* File Picker + URL Paste */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <input
+                        type="file"
+                        accept="video/*"
+                        multiple
+                        id="admin-private-video-file"
+                        className="hidden"
+                        onChange={(e) => {
+                          const files = e.target.files ? Array.from(e.target.files) : [];
+                          if (files.length > 0) {
+                            setPrivateSelectedFiles((prev) => [...prev, ...files]);
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => document.getElementById('admin-private-video-file')?.click()}
+                        className="w-full px-3 py-2.5 rounded-xl bg-[#0b0e18] hover:bg-[#151a2d] border border-dashed border-[#ff35bb]/60 text-xs text-white font-bold flex items-center justify-center gap-2"
+                      >
+                        <Upload className="w-4 h-4 text-[#ff35bb]" />
+                        <span>
+                          {privateSelectedFiles.length > 0
+                            ? `${privateSelectedFiles.length} file(s) selected (+ more)`
+                            : 'Select Videos (Max 500 MB · Ctrl+A)'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <textarea
+                      rows={1}
+                      value={privateUrlInput}
+                      onChange={(e) => setPrivateUrlInput(e.target.value)}
+                      placeholder="Or paste video links (one URL per line)"
+                      className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-2.5 py-2 text-xs text-white font-mono focus:outline-none focus:border-[#ff35bb]"
+                    />
+                  </div>
+
+                  {privateUploadStatus && (
+                    <div className="px-2.5 py-1.5 rounded-lg bg-[#00d2ff]/15 text-[#8ce8ff] text-xs">
+                      {privateUploadStatus}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="submit"
+                      disabled={isUploadingPrivateVideo}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-extrabold disabled:opacity-50 flex items-center gap-1.5"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{isUploadingPrivateVideo ? 'Uploading...' : 'Publish Videos'}</span>
+                    </button>
+
+                    {videos.length > 0 && onAddPrivateVideo && (
+                      <button
+                        type="button"
+                        onClick={() => setShowPromotePublicForm((v) => !v)}
+                        className="text-[11px] font-bold text-amber-300 hover:underline"
+                      >
+                        {showPromotePublicForm ? 'Hide Public List' : '+ Move from Public Videos'}
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {showPromotePublicForm && videos.length > 0 && onAddPrivateVideo && (
+                  <div className="pt-2.5 border-t border-[#252a3d] space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-[#cbd5e1]">
+                        Public Videos ({selectedPromoteVideoIds.length}/{videos.length})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedPromoteVideoIds(
+                            selectedPromoteVideoIds.length === videos.length ? [] : videos.map((v) => v.id)
+                          )
+                        }
+                        className="text-[11px] font-bold text-amber-300"
+                      >
+                        {selectedPromoteVideoIds.length === videos.length ? 'Deselect All' : 'Select All'}
+                      </button>
+                    </div>
+                    <div className="max-h-32 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1">
+                      {videos.map((v) => {
+                        const checked = selectedPromoteVideoIds.includes(v.id);
+                        return (
+                          <label
+                            key={v.id}
+                            className={`flex items-center gap-2 px-2 py-1 rounded-lg border text-[11px] cursor-pointer ${
+                              checked ? 'bg-[#ff35bb]/15 border-[#ff35bb] text-white' : 'bg-[#0b0e18] border-[#252a3d] text-[#9da4b8]'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() =>
+                                setSelectedPromoteVideoIds((prev) =>
+                                  prev.includes(v.id) ? prev.filter((id) => id !== v.id) : [...prev, v.id]
+                                )
+                              }
+                              className="accent-[#ff35bb]"
+                            />
+                            <span className="truncate">#{v.slotNumber} — {v.title}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={selectedPromoteVideoIds.length === 0}
+                      onClick={async () => {
+                        const targetGalleries =
+                          selectedPrivateGalleries.length > 0 ? selectedPrivateGalleries : (['Global Adult'] as PrivateGalleryName[]);
+                        const primaryGallery = targetGalleries[0];
+                        let nextSlot = privateVideos.reduce((m, v) => Math.max(m, v.slotNumber || 0), 0) + 1;
+                        let added = 0;
+                        const customFreeSeconds =
+                          privateFreePreviewDraft !== 'default'
+                            ? Math.max(0, Math.floor(Number(privateFreePreviewDraft) || 0))
+                            : undefined;
+
+                        for (const vidId of selectedPromoteVideoIds) {
+                          const src = videos.find((v) => v.id === vidId);
+                          if (!src) continue;
+                          await onAddPrivateVideo({
+                            id: `priv-${Date.now()}-${added}`,
+                            title: src.title,
+                            gallery: primaryGallery,
+                            galleries: targetGalleries,
+                            videoUrl: src.videoUrl,
+                            thumbnailUrl: src.thumbnailUrl,
+                            fallbackGradient: src.fallbackGradient,
+                            duration: src.duration,
+                            coinPrice: Math.max(1, Number(privateCoinPrice) || 50),
+                            ...(customFreeSeconds !== undefined ? { freePreviewSeconds: customFreeSeconds } : {}),
+                            views: 1,
+                            likes: 0,
+                            author: src.author,
+                            slotNumber: nextSlot++,
+                            createdAt: 'Just now',
+                            createdAtMs: Date.now() + added,
+                            isCloudChunked: src.isCloudChunked,
+                            ...(src.cloudChunkCount !== undefined ? { cloudChunkCount: src.cloudChunkCount } : {}),
+                            ...(src.fileSizeBytes !== undefined ? { fileSizeBytes: src.fileSizeBytes } : {}),
+                            videoType: src.videoType,
+                          });
+                          added++;
+                        }
+                        soundFX.playSuccess();
+                        setSelectedPromoteVideoIds([]);
+                        setShowPromotePublicForm(false);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-amber-400 text-black text-[11px] font-black disabled:opacity-40"
+                    >
+                      Move {selectedPromoteVideoIds.length} Selected to Private
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {/* 4. Private Videos List */}
-          <div className="space-y-2">
-            <h3 className="font-bold text-sm text-white">আপলোড করা প্রাইভেট ভিডিও ({privateVideos.length})</h3>
+          {/* 4. Private Videos List (Main Workspace with Inline Free Time & Coin Controls) */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-bold text-sm text-white">Uploaded Private Videos ({privateVideos.length})</h3>
+              {serialBatchNotice && (
+                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 text-[11px] font-bold">
+                  {serialBatchNotice}
+                </span>
+              )}
+            </div>
+
             {privateVideos.length === 0 ? (
               <div className="p-6 rounded-2xl bg-[#111522] border border-[#252a3d] text-center text-xs text-[#9da4b8]">
-                এখনো কোনো প্রাইভেট ভিডিও যোগ করা হয়নি।
+                No private videos have been added yet.
               </div>
             ) : (
-              <div className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {privateVideos.slice(0, visibleAdminPrivate).map((pv) => (
-                    <div
-                      key={pv.id}
-                      className="p-3 rounded-2xl bg-[#111522] border border-[#252a3d] flex items-center justify-between gap-3"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-12 h-14 rounded-xl overflow-hidden bg-[#1a1f36] shrink-0 relative">
-                          {pv.thumbnailUrl && !pv.thumbnailUrl.startsWith('blob:') ? (
-                            <img
-                              src={pv.thumbnailUrl}
-                              alt={pv.title}
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover blur-[2px]"
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center text-[#ff35bb]">
-                              <Flame className="w-5 h-5" />
-                            </div>
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <span className="px-2 py-0.5 rounded-full bg-[#ff35bb]/20 text-[#ff8ce4] text-[10px] font-bold">
-                              {pv.galleries && pv.galleries.length > 1
-                                ? `${pv.galleries.length} Galleries`
-                                : pv.gallery}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-full bg-amber-400/20 text-amber-300 text-[10px] font-black">
-                              {pv.coinPrice} Coins
-                            </span>
-                          </div>
-                          <h4 className="font-bold text-xs text-white truncate mt-1">{pv.title}</h4>
-                          <span className="text-[10px] text-[#9da4b8]">Duration: {pv.duration}</span>
-                        </div>
-                      </div>
-
-                      {onDeletePrivateVideo && (
+              <div className="space-y-2.5">
+                {/* Compact 1-Line Serial / Selection Batch Bar */}
+                {onBatchUpdatePrivateVideosPreviewSeconds && (
+                  <div className="p-2.5 rounded-xl bg-[#111522] border border-[#252a3d] flex flex-wrap items-center gap-2 text-xs">
+                    {selectedPrivateVideoIds.length > 0 ? (
+                      <div className="flex items-center gap-1.5">
+                        <span className="px-2 py-1 rounded-lg bg-[#ff35bb]/20 text-[#ff8ce4] text-[11px] font-bold">
+                          {selectedPrivateVideoIds.length} selected
+                        </span>
                         <button
                           type="button"
-                          onClick={() => {
-                            soundFX.playPop();
-                            onDeletePrivateVideo(pv.id);
-                          }}
-                          className="p-2 rounded-xl bg-red-500/15 hover:bg-red-500/30 text-red-400 transition-colors shrink-0"
-                          title="প্রাইভেট ভিডিও ডিলিট করুন"
+                          onClick={() => setSelectedPrivateVideoIds([])}
+                          className="text-[10px] text-red-300 hover:underline"
                         >
-                          <Trash2 className="w-4 h-4" />
+                          Clear
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-1">
+                        <span className="text-[11px] text-[#9da4b8] font-bold">Serial:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={Math.max(1, privateVideos.length)}
+                          value={serialFromInput}
+                          onChange={(e) => setSerialFromInput(e.target.value)}
+                          className="w-12 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-1.5 py-1 text-[11px] text-white font-mono text-center focus:outline-none"
+                        />
+                        <span className="text-[11px] text-[#9da4b8]">–</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={Math.max(1, privateVideos.length)}
+                          value={serialToInput}
+                          onChange={(e) => setSerialToInput(e.target.value)}
+                          className="w-12 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-1.5 py-1 text-[11px] text-white font-mono text-center focus:outline-none"
+                        />
+                      </div>
+                    )}
+
+                    <select
+                      value={
+                        serialBatchSeconds === 'default' ||
+                        FREE_PREVIEW_PRESETS.some((s) => String(s) === serialBatchSeconds)
+                          ? serialBatchSeconds
+                          : 'custom'
+                      }
+                      onChange={(e) => {
+                        if (e.target.value !== 'custom') setSerialBatchSeconds(e.target.value);
+                      }}
+                      className="bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2 py-1 text-[11px] text-white font-bold focus:outline-none"
+                    >
+                      <option value="default">Default</option>
+                      {FREE_PREVIEW_PRESETS.map((sec) => (
+                        <option key={sec} value={String(sec)}>
+                          {sec === 0 ? '0s (Lock)' : `${sec}s`}
+                        </option>
+                      ))}
+                      {serialBatchSeconds !== 'default' &&
+                        !FREE_PREVIEW_PRESETS.some((s) => String(s) === serialBatchSeconds) && (
+                          <option value="custom">{serialBatchSeconds}s</option>
+                        )}
+                    </select>
+
+                    <input
+                      type="number"
+                      min={0}
+                      max={600}
+                      value={serialBatchSeconds === 'default' ? '' : serialBatchSeconds}
+                      onChange={(e) =>
+                        setSerialBatchSeconds(
+                          e.target.value === '' ? 'default' : String(Math.max(0, Math.floor(Number(e.target.value) || 0)))
+                        )
+                      }
+                      placeholder="Seconds"
+                      className="w-16 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2 py-1 text-[11px] text-[#00d2ff] font-mono text-center focus:outline-none"
+                    />
+
+                    <input
+                      type="number"
+                      min={1}
+                      value={serialBatchCoins}
+                      onChange={(e) => setSerialBatchCoins(e.target.value)}
+                      placeholder="Coin (Optional)"
+                      className="w-28 bg-[#0b0e18] border border-[#252a3d] rounded-lg px-2 py-1 text-[11px] text-amber-300 font-mono text-center focus:outline-none"
+                    />
+
+                    <button
+                      type="button"
+                      disabled={isApplyingSerialBatch}
+                      onClick={async () => {
+                        let targetIds: string[] = [];
+                        let label = '';
+                        if (selectedPrivateVideoIds.length > 0) {
+                          targetIds = selectedPrivateVideoIds;
+                          label = `${targetIds.length} videos`;
+                        } else {
+                          const fromIdx = Math.max(1, Math.floor(Number(serialFromInput) || 1));
+                          const toIdx = Math.max(fromIdx, Math.floor(Number(serialToInput) || fromIdx));
+                          targetIds = privateVideos.slice(fromIdx - 1, toIdx).map((v) => v.id);
+                          label = `#${fromIdx}–#${Math.min(toIdx, privateVideos.length)}`;
+                        }
+                        if (targetIds.length === 0) return;
+
+                        const nextSec =
+                          serialBatchSeconds === 'default'
+                            ? undefined
+                            : Math.max(0, Math.floor(Number(serialBatchSeconds) || 0));
+                        const nextCoin =
+                          serialBatchCoins.trim() !== ''
+                            ? Math.max(1, Math.floor(Number(serialBatchCoins) || 1))
+                            : undefined;
+
+                        setIsApplyingSerialBatch(true);
+                        try {
+                          await onBatchUpdatePrivateVideosPreviewSeconds(targetIds, nextSec, nextCoin);
+                          soundFX.playSuccess();
+                          setSelectedPrivateVideoIds([]);
+                          setSerialBatchNotice(`✓ ${label} Synced!`);
+                          setTimeout(() => setSerialBatchNotice(null), 3000);
+                        } finally {
+                          setIsApplyingSerialBatch(false);
+                        }
+                      }}
+                      className="px-3 py-1 rounded-lg bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-[11px] font-extrabold disabled:opacity-50 ml-auto"
+                    >
+                      {isApplyingSerialBatch ? 'Syncing...' : 'Batch Save'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                  {privateVideos.slice(0, visibleAdminPrivate).map((pv, idx) => (
+                    <AdminPrivateVideoCard
+                      key={pv.id}
+                      video={pv}
+                      serialIndex={idx + 1}
+                      globalFreeSeconds={getGlobalFreePreviewSeconds(tempBanner)}
+                      isSelected={selectedPrivateVideoIds.includes(pv.id)}
+                      onToggleSelect={(id) =>
+                        setSelectedPrivateVideoIds((prev) =>
+                          prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+                        )
+                      }
+                      onPlay={onPlayPrivateVideo}
+                      onEdit={(pv) => setEditingPrivateVideo({ ...pv })}
+                      onUpdate={onUpdatePrivateVideo}
+                      onDelete={onDeletePrivateVideo}
+                    />
                   ))}
                 </div>
-                {privateVideos.length > visibleAdminPrivate && (
-                  <button
-                    type="button"
-                    onClick={() => setVisibleAdminPrivate((c) => c + 30)}
-                    className="w-full py-2.5 rounded-2xl bg-[#161a2b] hover:bg-[#1f2540] border border-[#252a3d] text-xs font-bold text-[#00d2ff] transition-colors"
-                  >
-                    আরও প্রাইভেট ভিডিও দেখুন ({privateVideos.length - visibleAdminPrivate}টি বাকি)
-                  </button>
-                )}
+
+                <AutoScrollSentinel
+                  hasMore={privateVideos.length > visibleAdminPrivate}
+                  onLoadMore={() => setVisibleAdminPrivate((c) => Math.min(privateVideos.length, c + 30))}
+                  label="Loading more private videos automatically..."
+                  remainingCount={Math.max(0, privateVideos.length - visibleAdminPrivate)}
+                />
               </div>
             )}
           </div>
@@ -4907,7 +6920,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 const editCoinPrice = getMediaCoinPrice(editingPhoto, bannerConfig);
                 return (
                   <div className="p-3 rounded-xl bg-[#0b0e18] border border-[#252a3d] space-y-2.5">
-                    <span className="text-xs font-bold text-white block">ব্লার ও লক অপশন (Blur Control)</span>
+                    <span className="text-xs font-bold text-white block">Blur &amp; Lock Control</span>
                     <div className="grid grid-cols-3 gap-1.5">
                       <button
                         type="button"
@@ -4921,7 +6934,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
                         }`}
                       >
-                        ক্লিয়ার
+                        Clear
                       </button>
                       <button
                         type="button"
@@ -4935,7 +6948,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
                         }`}
                       >
-                        শুধু ব্লার
+                        Blur Only
                       </button>
                       <button
                         type="button"
@@ -4954,13 +6967,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
                         }`}
                       >
-                        কয়েন লক
+                        Coin Lock
                       </button>
                     </div>
 
                     {editPhotoBlurMode === 'coin' && (
                       <div className="flex items-center justify-between gap-2 pt-1">
-                        <span className="text-[11px] text-amber-300 font-semibold">আনলক কয়েন (Coins):</span>
+                        <span className="text-[11px] text-amber-300 font-semibold">Unlock Coins:</span>
                         <input
                           type="number"
                           min={1}
@@ -5053,8 +7066,10 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                       try {
                         setIsReplacingVideoFile(true);
                         soundFX.playPop();
-                        const meta = await extractVideoMeta(file);
-                        await saveLocalVideoBlob(editingVideo.id, file);
+                        const meta = await extractVideoMeta(file, 2500);
+                        if (file.size <= 80 * 1024 * 1024) {
+                          saveLocalVideoBlob(editingVideo.id, file).catch(() => {});
+                        }
                         let persistedUrl = '';
                         let isCloudChunked = false;
                         let cloudChunkCount: number | undefined;
@@ -5065,8 +7080,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                         } else {
                           const cloudRes = await uploadVideoToFirestoreChunks(editingVideo.id, file, file.name);
                           persistedUrl = cloudRes.streamUrl;
-                          isCloudChunked = true;
-                          cloudChunkCount = cloudRes.totalChunks;
+                          isCloudChunked = cloudRes.totalChunks > 0;
+                          cloudChunkCount = cloudRes.totalChunks > 0 ? cloudRes.totalChunks : undefined;
                           fileSizeBytes = cloudRes.sizeBytes;
                         }
                         setBrokenVideoIds((prev) => {
@@ -5100,7 +7115,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                     className="px-3 py-1.5 rounded-xl bg-[#1b2138] hover:bg-[#252d4c] text-white text-xs font-medium border border-[#252a3d] flex items-center gap-1.5 transition-colors disabled:opacity-50"
                   >
                     <Upload className="w-3.5 h-3.5 text-[#00d2ff]" />
-                    <span>{isReplacingVideoFile ? 'ক্লাউডে আপলোড হচ্ছে...' : 'Browse MP4 from device (Cloud Save)'}</span>
+                    <span>{isReplacingVideoFile ? 'Uploading to Cloud...' : 'Browse MP4 from device (Cloud Save)'}</span>
                   </button>
                 </div>
                 <input
@@ -5155,7 +7170,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 const editCoinPrice = getMediaCoinPrice(editingVideo, bannerConfig);
                 return (
                   <div className="p-3 rounded-xl bg-[#0b0e18] border border-[#252a3d] space-y-2.5">
-                    <span className="text-xs font-bold text-white block">ব্লার ও লক অপশন (Blur Control)</span>
+                    <span className="text-xs font-bold text-white block">Blur &amp; Lock Control</span>
                     <div className="grid grid-cols-3 gap-1.5">
                       <button
                         type="button"
@@ -5169,7 +7184,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
                         }`}
                       >
-                        ক্লিয়ার
+                        Clear
                       </button>
                       <button
                         type="button"
@@ -5183,7 +7198,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
                         }`}
                       >
-                        শুধু ব্লার
+                        Blur Only
                       </button>
                       <button
                         type="button"
@@ -5202,13 +7217,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                             : 'bg-[#151a2d] text-[#9da4b8] border-[#252a3d]'
                         }`}
                       >
-                        কয়েন লক
+                        Coin Lock
                       </button>
                     </div>
 
                     {editVideoBlurMode === 'coin' && (
                       <div className="flex items-center justify-between gap-2 pt-1">
-                        <span className="text-[11px] text-amber-300 font-semibold">আনলক কয়েন (Coins):</span>
+                        <span className="text-[11px] text-amber-300 font-semibold">Unlock Coins:</span>
                         <input
                           type="number"
                           min={1}
@@ -5240,6 +7255,248 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#8b4dff] to-[#00d2ff] text-white text-xs font-bold mt-2"
               >
                 Save Video Slot
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT PRIVATE VIDEO MODAL */}
+      {editingPrivateVideo && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto bg-[#111522] border border-[#ff35bb]/40 rounded-2xl p-5 shadow-2xl">
+            <div className="flex items-center justify-between pb-3 border-b border-[#252a3d]">
+              <h3 className="font-bold text-base text-white flex items-center gap-2">
+                <Flame className="w-4 h-4 text-[#ff35bb]" />
+                <span>Edit Private Video (#{editingPrivateVideo.slotNumber || 1})</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditingPrivateVideo(null)}
+                className="w-7 h-7 rounded-full bg-[#161a2b] text-white flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!onUpdatePrivateVideo) return;
+                soundFX.playSuccess();
+                await onUpdatePrivateVideo(editingPrivateVideo);
+                setEditingPrivateVideo(null);
+              }}
+              className="space-y-3 mt-4"
+            >
+              <div>
+                <label className="block text-xs font-bold text-[#d5cce7] mb-1">Title</label>
+                <input
+                  type="text"
+                  required
+                  value={editingPrivateVideo.title}
+                  onChange={(e) =>
+                    setEditingPrivateVideo({ ...editingPrivateVideo, title: e.target.value })
+                  }
+                  className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#d5cce7] mb-1">Galleries</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {PRIVATE_GALLERIES.map((g) => {
+                    const currentList =
+                      editingPrivateVideo.galleries && editingPrivateVideo.galleries.length > 0
+                        ? editingPrivateVideo.galleries
+                        : [editingPrivateVideo.gallery];
+                    const active = currentList.includes(g.id);
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => {
+                          soundFX.playPop();
+                          let next = active
+                            ? currentList.filter((x) => x !== g.id)
+                            : [...currentList, g.id];
+                          if (next.length === 0) next = [g.id];
+                          setEditingPrivateVideo({
+                            ...editingPrivateVideo,
+                            gallery: next[0],
+                            galleries: next,
+                          });
+                        }}
+                        className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all ${
+                          active
+                            ? 'bg-[#ff35bb]/25 text-white border-[#ff35bb]'
+                            : 'bg-[#0b0e18] text-[#9da4b8] border-[#252a3d]'
+                        }`}
+                      >
+                        {g.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#d5cce7] mb-1">Replace Video File / Stream URL</label>
+                <div className="flex gap-2 mb-2">
+                  <input
+                    type="file"
+                    accept="video/*"
+                    id="admin-private-video-replace"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file || !editingPrivateVideo) return;
+                      try {
+                        setIsReplacingPrivateVideoFile(true);
+                        soundFX.playPop();
+                        const meta = await extractVideoMeta(file, 2500);
+                        if (file.size <= 80 * 1024 * 1024) {
+                          saveLocalVideoBlob(editingPrivateVideo.id, file).catch(() => {});
+                        }
+                        let persistedUrl = '';
+                        let isCloudChunked = false;
+                        let cloudChunkCount: number | undefined;
+                        let fileSizeBytes: number | undefined;
+                        if (file.size <= MAX_INLINE_VIDEO_BYTES) {
+                          persistedUrl = await blobToDataUrl(file);
+                        } else {
+                          const cloudRes = await uploadVideoToFirestoreChunks(
+                            editingPrivateVideo.id,
+                            file,
+                            file.name
+                          );
+                          persistedUrl = cloudRes.streamUrl;
+                          isCloudChunked = cloudRes.totalChunks > 0;
+                          cloudChunkCount = cloudRes.totalChunks > 0 ? cloudRes.totalChunks : undefined;
+                          fileSizeBytes = cloudRes.sizeBytes;
+                        }
+                        setEditingPrivateVideo({
+                          ...editingPrivateVideo,
+                          videoUrl: persistedUrl,
+                          thumbnailUrl: meta.thumbnailUrl,
+                          duration: meta.durationStr,
+                          isCloudChunked,
+                          ...(cloudChunkCount !== undefined ? { cloudChunkCount } : {}),
+                          ...(fileSizeBytes !== undefined ? { fileSizeBytes } : {}),
+                        });
+                        soundFX.playSuccess();
+                      } catch (err) {
+                        console.error('Could not replace private video:', err);
+                      } finally {
+                        setIsReplacingPrivateVideoFile(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={isReplacingPrivateVideoFile}
+                    onClick={() => document.getElementById('admin-private-video-replace')?.click()}
+                    className="px-3 py-1.5 rounded-xl bg-[#1b2138] hover:bg-[#252d4c] text-white text-xs font-medium border border-[#252a3d] flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-[#ff35bb]" />
+                    <span>{isReplacingPrivateVideoFile ? 'Uploading...' : 'Select New MP4 File'}</span>
+                  </button>
+                  {onPlayPrivateVideo && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        soundFX.playPop();
+                        onPlayPrivateVideo(editingPrivateVideo);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-[#00d2ff]/20 hover:bg-[#00d2ff]/30 text-[#00d2ff] border border-[#00d2ff]/40 text-xs font-bold flex items-center gap-1"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Play</span>
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={editingPrivateVideo.videoUrl}
+                  onChange={(e) =>
+                    setEditingPrivateVideo({ ...editingPrivateVideo, videoUrl: e.target.value })
+                  }
+                  className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-[#d5cce7] mb-1">Thumbnail Image URL</label>
+                <input
+                  type="text"
+                  value={editingPrivateVideo.thumbnailUrl}
+                  onChange={(e) =>
+                    setEditingPrivateVideo({ ...editingPrivateVideo, thumbnailUrl: e.target.value })
+                  }
+                  className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-3 py-2 text-xs text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block text-[11px] font-bold text-[#d5cce7] mb-1">Duration</label>
+                  <input
+                    type="text"
+                    value={editingPrivateVideo.duration}
+                    onChange={(e) =>
+                      setEditingPrivateVideo({ ...editingPrivateVideo, duration: e.target.value })
+                    }
+                    className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-2.5 py-2 text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-[#00d2ff] mb-1">Free Time (Sec)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={600}
+                    placeholder={`${getGlobalFreePreviewSeconds(tempBanner)}`}
+                    value={
+                      typeof editingPrivateVideo.freePreviewSeconds === 'number'
+                        ? editingPrivateVideo.freePreviewSeconds
+                        : ''
+                    }
+                    onChange={(e) => {
+                      const v = e.target.value.trim();
+                      const next = { ...editingPrivateVideo };
+                      if (v === '') {
+                        delete next.freePreviewSeconds;
+                      } else {
+                        next.freePreviewSeconds = Math.max(0, Math.floor(Number(v) || 0));
+                      }
+                      setEditingPrivateVideo(next);
+                    }}
+                    className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-2.5 py-2 text-xs text-[#00d2ff] font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-amber-300 mb-1">Coins</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={editingPrivateVideo.coinPrice}
+                    onChange={(e) =>
+                      setEditingPrivateVideo({
+                        ...editingPrivateVideo,
+                        coinPrice: Math.max(1, Math.floor(Number(e.target.value) || 1)),
+                      })
+                    }
+                    className="w-full bg-[#0b0e18] border border-[#252a3d] rounded-xl px-2.5 py-2 text-xs text-amber-300 font-bold"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-bold mt-2 shadow-lg shadow-[#ff35bb]/25"
+              >
+                Save &amp; Live Sync
               </button>
             </form>
           </div>

@@ -1,10 +1,10 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Heart, Search, Filter, Plus, Sparkles, Layers, Download, Eye, EyeOff, Lock, Award, Coins } from 'lucide-react';
 import { PhotoItem, CategoryType, AppBannerConfig, UserProfile } from '../types';
 import { soundFX } from '../utils/audio';
-import { AdBanner } from '../components/AdBanner';
 import { BannerAd300x250 } from '../components/BannerAd300x250';
 import { BannerAd320x50 } from '../components/BannerAd320x50';
+import { InGridAdCard } from '../components/InGridAdCard';
 import { triggerMediaDownload } from '../utils/downloadHelper';
 import { formatLikes, formatViews } from '../utils/formatters';
 import { isPhotoLocked, isPhotoCardBlurred, isCoinLockedPhoto, getMediaCoinPrice } from '../utils/unlockStore';
@@ -60,8 +60,9 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
 }) => {
   const [sortBy, setSortBy] = useState<'newest' | 'slot' | 'likes' | 'views'>('newest');
   const [visibleCount, setVisibleCount] = useState(24);
+  const galleryLoadMoreRef = useRef<HTMLDivElement | null>(null);
 
-  React.useEffect(() => {
+  useEffect(() => {
     setVisibleCount(24);
   }, [selectedCategory, searchQuery, sortBy]);
 
@@ -100,6 +101,53 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
       }),
     [filtered, sortBy]
   );
+
+  const hasMoreGalleryPhotos = visibleCount < sorted.length;
+
+  useEffect(() => {
+    if (!hasMoreGalleryPhotos) return;
+    const el = galleryLoadMoreRef.current;
+    if (!el) return;
+
+    let scheduled = false;
+    const loadNextBatch = () => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        setVisibleCount((prev) => {
+          if (prev >= sorted.length) return prev;
+          return Math.min(sorted.length, prev + 24);
+        });
+      });
+    };
+
+    let observer: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            loadNextBatch();
+          }
+        },
+        { rootMargin: '900px 0px', threshold: 0.01 }
+      );
+      observer.observe(el);
+    }
+
+    const handleScrollCheck = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= window.innerHeight + 900) {
+        loadNextBatch();
+      }
+    };
+
+    window.addEventListener('scroll', handleScrollCheck, { passive: true });
+    return () => {
+      if (observer) observer.disconnect();
+      window.removeEventListener('scroll', handleScrollCheck);
+    };
+  }, [hasMoreGalleryPhotos, sorted.length, visibleCount]);
 
   return (
     <div className="w-full max-w-full min-w-0 space-y-4 pb-24 animate-in fade-in duration-300">
@@ -141,9 +189,6 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           );
         })}
       </div>
-
-      {/* Top 320x50 Mobile Display Banner in Gallery */}
-      <BannerAd320x50 placement="gallery" />
 
       {/* Controls Bar: Results count & Sort */}
       <div className="flex items-center justify-between text-xs text-[#9da4b8]">
@@ -199,6 +244,11 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
             const isBlurOnly = isBlurred && !isCoinLocked && !isAdLocked;
             const isLocked = isCoinLocked || isAdLocked;
             const coinPrice = getMediaCoinPrice(photo, bannerConfig);
+            const showInGridAd = index === 2 || (index > 2 && (index - 2) % 5 === 0);
+            const adCardsSoFar = index >= 2 ? 1 + Math.floor((index - 2) / 5) : 0;
+            const totalGridCells = index + 1 + adCardsSoFar;
+            const showFullBanner = totalGridCells % 8 === 0 && index < Math.min(sorted.length, visibleCount) - 1;
+            const adStep = Math.floor(totalGridCells / 8);
 
             return (
               <React.Fragment key={photo.id ? `gallery-photo-${photo.id}` : `gallery-slot-${photo.slotNumber}-${index}`}>
@@ -352,15 +402,22 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
                   </div>
                 </div>
 
-              {/* In-Feed Banner Ad periodically every 8 photos while scrolling */}
-              {(index + 1) % 8 === 0 && index < sorted.length - 1 && (
-                <div className="col-span-full my-1">
-                  {Math.floor((index + 1) / 8) % 3 === 1 ? (
-                    <BannerAd320x50 placement={`gallery-scroll-${Math.floor((index + 1) / 8)}`} />
-                  ) : Math.floor((index + 1) / 8) % 3 === 2 ? (
-                    <BannerAd300x250 placement={`gallery-scroll-${Math.floor((index + 1) / 8)}`} />
+              {/* Native In-Grid AD Card (slot #4 Row 2 Right & repeating every 5 photos) */}
+              {showInGridAd && (
+                <InGridAdCard
+                  placement={`gallery-ingrid-${index}`}
+                  config={bannerConfig}
+                  aspectClass="aspect-[3/4]"
+                />
+              )}
+
+              {/* In-Feed Full-Width Banner Ad aligned cleanly on even 2-column rows */}
+              {showFullBanner && (
+                <div className="col-span-full w-full max-w-full overflow-hidden my-1">
+                  {adStep % 2 === 1 ? (
+                    <BannerAd320x50 placement={`gallery-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
                   ) : (
-                    <AdBanner slotName={`gallery-infeed-${index}`} format="infeed" config={bannerConfig} />
+                    <BannerAd300x250 placement={`gallery-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
                   )}
                 </div>
               )}
@@ -368,28 +425,22 @@ export const GalleryView: React.FC<GalleryViewProps> = ({
           );
         })}
       </div>
-      {sorted.length > visibleCount && (
-        <div className="flex justify-center pt-2">
-          <button
-            type="button"
-            onClick={() => {
-              soundFX.playPop();
-              setVisibleCount((c) => c + 24);
-            }}
-            className="px-6 py-2.5 rounded-2xl bg-gradient-to-r from-[#ff35bb]/20 to-[#8b4dff]/20 hover:from-[#ff35bb]/35 hover:to-[#8b4dff]/35 border border-[#ff35bb]/40 text-xs font-extrabold text-white transition-all"
-          >
-            আরও ফটো দেখুন (+24 · {sorted.length - visibleCount}টি বাকি)
-          </button>
+      {hasMoreGalleryPhotos && (
+        <div
+          ref={galleryLoadMoreRef}
+          className="flex items-center justify-center gap-2 pt-2 text-[11px] font-medium text-[#9da4b8]"
+        >
+          <span className="w-2 h-2 rounded-full bg-[#ff35bb] animate-ping" />
+          <span>আরও ছবি অটোমেটিক লোড হচ্ছে...</span>
         </div>
       )}
       </>
       )}
 
-      {/* 300x250 Display Banner Advertisement (Gallery) */}
-      <BannerAd300x250 placement="gallery" />
-
-      {/* Bottom Google AdMob / AdSense Banner */}
-      <AdBanner slotName="gallery-bottom" format="banner" config={bannerConfig} />
+      {/* Bottom Banner Advertisement matching exact grid width */}
+      <div className="w-full max-w-2xl mx-auto overflow-hidden">
+        <BannerAd300x250 placement="gallery" config={bannerConfig} className="!my-0" />
+      </div>
     </div>
   );
 };

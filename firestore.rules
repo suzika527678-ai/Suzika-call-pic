@@ -1,0 +1,278 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        (
+          request.auth.token.email == 'suzika527678@gmail.com' &&
+          request.auth.token.email_verified == true
+        ) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isSafeHttpUrlString(value) {
+      return value is string &&
+        value.size() >= 10 &&
+        value.size() <= 1000 &&
+        value.matches('^https?://.*');
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 3 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPaymentNumberRequest(data) {
+      return data.keys().hasAll([
+          'id',
+          'requesterId',
+          'userName',
+          'userPhone',
+          'method',
+          'packageId',
+          'coins',
+          'amountBdt',
+          'status',
+          'createdAt',
+          'createdAtMs'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'requesterId',
+          'userName',
+          'userPhone',
+          'method',
+          'packageId',
+          'coins',
+          'amountBdt',
+          'status',
+          'approvedNumber',
+          'createdAt',
+          'createdAtMs',
+          'processedAtMs'
+        ]) &&
+        isValidId(data.id) &&
+        data.requesterId is string && data.requesterId.size() >= 3 && data.requesterId.size() <= 128 &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 100 &&
+        data.userPhone is string && data.userPhone.size() >= 4 && data.userPhone.size() <= 32 &&
+        data.method in ['bkash', 'nagad', 'rocket'] &&
+        data.packageId is string && data.packageId.size() >= 1 && data.packageId.size() <= 64 &&
+        (data.coins is int || data.coins is float) && data.coins >= 1 && data.coins <= 1000000 &&
+        (data.amountBdt is int || data.amountBdt is float) && data.amountBdt >= 1 && data.amountBdt <= 1000000 &&
+        data.status in ['pending', 'approved', 'rejected'] &&
+        data.createdAt is string && data.createdAt.size() >= 1 && data.createdAt.size() <= 80 &&
+        (data.createdAtMs is int || data.createdAtMs is float) &&
+        (!('approvedNumber' in data) || (data.approvedNumber is string && data.approvedNumber.size() <= 40)) &&
+        (!('processedAtMs' in data) || data.processedAtMs is int || data.processedAtMs is float);
+    }
+
+    function isValidDeviceChatQuota(data, deviceId) {
+      return data.keys().hasAll(['deviceId', 'guestSmsUsed', 'accountFreeSmsUsed', 'updatedAtMs']) &&
+        data.keys().hasOnly([
+          'deviceId',
+          'boundUserId',
+          'boundPhone',
+          'boundPhoneDigits',
+          'boundName',
+          'guestSmsUsed',
+          'accountFreeSmsUsed',
+          'updatedAtMs'
+        ]) &&
+        isValidId(data.deviceId) &&
+        data.deviceId == deviceId &&
+        (data.guestSmsUsed is int || data.guestSmsUsed is float) && data.guestSmsUsed >= 0 && data.guestSmsUsed <= 1000 &&
+        (data.accountFreeSmsUsed is int || data.accountFreeSmsUsed is float) && data.accountFreeSmsUsed >= 0 && data.accountFreeSmsUsed <= 100000 &&
+        (data.updatedAtMs is int || data.updatedAtMs is float) &&
+        (!('boundUserId' in data) || (data.boundUserId is string && data.boundUserId.size() <= 128)) &&
+        (!('boundPhone' in data) || (data.boundPhone is string && data.boundPhone.size() <= 32)) &&
+        (!('boundPhoneDigits' in data) || (data.boundPhoneDigits is string && data.boundPhoneDigits.size() <= 32)) &&
+        (!('boundName' in data) || (data.boundName is string && data.boundName.size() <= 100));
+    }
+
+    function isValidFeaturedAppLink(data) {
+      return data.keys().hasAll(['url', 'title', 'description', 'buttonText', 'enabled']) &&
+        data.keys().hasOnly([
+          'url',
+          'title',
+          'description',
+          'imageUrl',
+          'buttonText',
+          'enabled',
+          'autoFetchedTitle',
+          'autoFetchedDescription',
+          'autoFetchedImageUrl',
+          'autoFetchedDomain',
+          'updatedAtMs',
+          'updatedByEmail'
+        ]) &&
+        isSafeHttpUrlString(data.url) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 140 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.buttonText is string && data.buttonText.size() >= 1 && data.buttonText.size() <= 32 &&
+        data.enabled is bool &&
+        (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 960000)) &&
+        (!('autoFetchedTitle' in data) || (data.autoFetchedTitle is string && data.autoFetchedTitle.size() <= 160)) &&
+        (!('autoFetchedDescription' in data) || (data.autoFetchedDescription is string && data.autoFetchedDescription.size() <= 320)) &&
+        (!('autoFetchedImageUrl' in data) || (data.autoFetchedImageUrl is string && data.autoFetchedImageUrl.size() <= 1000)) &&
+        (!('autoFetchedDomain' in data) || (data.autoFetchedDomain is string && data.autoFetchedDomain.size() <= 160)) &&
+        (!('updatedAtMs' in data) || data.updatedAtMs is int || data.updatedAtMs is float) &&
+        (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 160));
+    }
+
+    // =========================================================================
+    // Dedicated Featured App / Profile Link Settings (Strict Admin-Only Write)
+    // =========================================================================
+    match /settings/featuredAppLink {
+      // Public read limited exclusively to this featured document (no collection listing)
+      allow get: if true;
+      allow list: if false;
+
+      allow create: if isAdmin() && isValidFeaturedAppLink(request.resource.data);
+      allow update: if isAdmin() &&
+        isValidFeaturedAppLink(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'url',
+          'title',
+          'description',
+          'imageUrl',
+          'buttonText',
+          'enabled',
+          'autoFetchedTitle',
+          'autoFetchedDescription',
+          'autoFetchedImageUrl',
+          'autoFetchedDomain',
+          'updatedAtMs',
+          'updatedByEmail'
+        ]);
+      allow delete: if isAdmin();
+    }
+
+    // =========================================================================
+    // Existing Application Settings & Live Collections
+    // =========================================================================
+    match /admins/{uid} {
+      allow get: if isAuthenticated() && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+
+    match /settings/bannerConfig {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /settings/syncMeta {
+      allow get: if true;
+      allow list: if false;
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /photos/{photoId} {
+      allow read, write: if true;
+    }
+
+    match /videos/{videoId} {
+      allow read, write: if true;
+    }
+
+    match /privateVideos/{videoId} {
+      allow read, write: if true;
+    }
+
+    match /videoFiles/{fileId} {
+      allow read, write: if true;
+    }
+
+    match /videoChunks/{chunkId} {
+      allow read, write: if true;
+    }
+
+    match /photoFiles/{fileId} {
+      allow read, write: if true;
+    }
+
+    match /photoChunks/{chunkId} {
+      allow read, write: if true;
+    }
+
+    match /apkFiles/{fileId} {
+      allow read, write: if true;
+    }
+
+    match /apkChunks/{chunkId} {
+      allow read, write: if true;
+    }
+
+    match /comments/{commentId} {
+      allow read, write: if true;
+    }
+
+    match /adminMessages/{messageId} {
+      allow read, write: if true;
+    }
+
+    match /smartChatMessages/{messageId} {
+      allow read, write: if true;
+    }
+
+    match /smartChatStatus/{statusId} {
+      allow read, write: if true;
+    }
+
+    match /registeredUsers/{userId} {
+      allow read, write: if true;
+    }
+
+    match /guestVisitors/{visitorId} {
+      allow read, write: if true;
+    }
+
+    match /coinRechargeRequests/{requestId} {
+      allow read, write: if true;
+    }
+
+    match /paymentNumberRequests/{requestId} {
+      allow read: if true;
+      allow create, update: if isValidId(requestId) && isValidPaymentNumberRequest(request.resource.data);
+      allow delete: if true;
+    }
+
+    match /deviceChatQuotas/{deviceId} {
+      allow get: if isValidId(deviceId);
+      allow list: if isAdmin();
+      allow create: if isValidId(deviceId) && isValidDeviceChatQuota(request.resource.data, deviceId);
+      allow update: if isValidId(deviceId) &&
+        isValidDeviceChatQuota(request.resource.data, deviceId) &&
+        request.resource.data.guestSmsUsed >= resource.data.guestSmsUsed &&
+        request.resource.data.accountFreeSmsUsed >= resource.data.accountFreeSmsUsed &&
+        (
+          !('boundUserId' in resource.data) ||
+          resource.data.boundUserId == '' ||
+          request.resource.data.boundUserId == resource.data.boundUserId
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /linkPreviews/{previewId} {
+      allow read, write: if true;
+    }
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

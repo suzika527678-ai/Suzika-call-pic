@@ -22,6 +22,14 @@ export const DEFAULT_BANNER_CONFIG: AppBannerConfig = {
   heroTitle: 'Your daily dose of',
   heroHighlight: 'photos & videos.',
   heroSubtitle: 'Discover the ultimate gallery, inspect HD slots, share community comments, and stay connected with creators.',
+  heroBannerMode: 'auto',
+  heroNetworkAdEnabled: false,
+  heroNetworkAdType: 'adsense',
+  heroAdSenseSlotId: '',
+  heroAdMobBannerUnitId: REAL_ADMOB_CONFIG.bannerUnitId,
+  heroCustomAdTag: '',
+  heroSliderIntervalMs: 5000,
+  heroPromotions: [],
   sponsorTitle: 'Sponsored Space',
   sponsorSubtitle: 'SUZIKA Partner Network · Adaptive Banner',
   sponsorBadge: 'AdMob Partner',
@@ -41,7 +49,10 @@ export const DEFAULT_BANNER_CONFIG: AppBannerConfig = {
   bkashNumber: '',
   nagadNumber: '',
   rocketNumber: '',
+  hidePaymentNumbers: false,
   defaultPrivateVideoCoins: 50,
+  privateFreePreviewEnabled: true,
+  privateFreePreviewSeconds: 2,
   // Google Real Production AdMob IDs (Android)
   admobAppId: REAL_ADMOB_CONFIG.appId,
   admobBannerUnitId: REAL_ADMOB_CONFIG.bannerUnitId,
@@ -71,6 +82,17 @@ export const DEFAULT_BANNER_CONFIG: AppBannerConfig = {
   adsenseInfeedSlot: '5711593220',
   webAdScriptUrl: 'https://bicea.org/14/093a72dbe61f55a96cba26f6e5414547',
   adsterraBannerKey: '',
+  adsterraBanner320Tag: `<script>
+  atOptions = {
+    'key' : 'd116591f3d2e03ba5d0c1b3a572d79d1',
+    'format' : 'iframe',
+    'height' : 50,
+    'width' : 320,
+    'params' : {}
+  };
+</script>
+<script data-cfasync="false" src="https://bicea.org/22/d116591f3d2e03ba5d0c1b3a572d79d1"></script>`,
+  adsterraBanner300Tag: '',
   webVideoAdUrl: '',
   webSmartLinkUrl: '',
   webBannerImageUrl: '',
@@ -95,6 +117,21 @@ export const DEFAULT_BANNER_CONFIG: AppBannerConfig = {
   linkPreviewTitle: 'SUZIKA Call Pic – HD Photo Gallery & Video Reels',
   linkPreviewDescription: 'SUZIKA Call Pic — Explore our HD photo gallery, full-screen video reels, and vibrant creator community right on your mobile or desktop.',
   linkPreviewUpdatedAt: 0,
+  separateAdEnabled: true,
+  separateAdProvider: 'none',
+  separateAdDesktopSlot: '',
+  separateAdMobileSlot: '',
+  separateAdAdMobUnitId: '',
+  separateAdCustomCode: '',
+  separateAdFrequencyEveryN: 1,
+  separateAdCooldownMinutes: 0,
+  suzikaOfficialName: 'SUZIKA Official',
+  suzikaOfficialAvatarUrl: '',
+  suzikaAiAutoReplyEnabled: true,
+  suzikaAiPersonaPrompt: '',
+  telegramSectionTitle: 'অফিশিয়াল টেলিগ্রাম গ্রুপ ও চ্যানেল',
+  telegramSectionSubtitle: 'আমাদের অফিসিয়াল গ্রুপ, চ্যানেল ও স্পেশাল লিংকে যুক্ত থাকুন',
+  telegramLinks: [],
 };
 
 export const INITIAL_PROFILE: UserProfile = {

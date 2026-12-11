@@ -2,9 +2,10 @@ import React, { useState, useRef, useMemo } from 'react';
 import { Play, Plus, Film, Heart, Eye, EyeOff, Download, Trash2, Smartphone, Lock, Award, Upload, Coins } from 'lucide-react';
 import { VideoItem, CategoryType, AppBannerConfig, UserProfile } from '../types';
 import { soundFX } from '../utils/audio';
-import { AdBanner } from '../components/AdBanner';
 import { BannerAd300x250 } from '../components/BannerAd300x250';
 import { BannerAd320x50 } from '../components/BannerAd320x50';
+import { InGridAdCard } from '../components/InGridAdCard';
+import { AutoScrollSentinel } from '../components/AutoScrollSentinel';
 import { triggerMediaDownload } from '../utils/downloadHelper';
 import { formatLikes } from '../utils/formatters';
 import { isVideoLocked, isVideoCardBlurred, isCoinLockedVideo, getMediaCoinPrice } from '../utils/unlockStore';
@@ -111,7 +112,7 @@ export const VideoView: React.FC<VideoViewProps> = ({
   // Sort newest uploaded videos first so newly added slots appear at the top
   const sortedVideos = useMemo(() => [...filtered].sort(sortMediaNewestFirst), [filtered]);
 
-  // Pre-warm VideoPlayerModal chunk + start/end metadata chunks of top 2 unlocked videos when progressive streaming is ready
+  // Pre-warm VideoPlayerModal chunk + start/end metadata chunks of top 4 unlocked videos when progressive streaming is ready
   React.useEffect(() => {
     import('../components/VideoPlayerModal').catch(() => {});
     if (sortedVideos.length === 0) return;
@@ -124,7 +125,7 @@ export const VideoView: React.FC<VideoViewProps> = ({
           warmed++;
         }
       }
-    }, 100);
+    }, 120);
     return () => window.clearTimeout(timer);
   }, [sortedVideos, bannerConfig, userProfile]);
 
@@ -206,9 +207,6 @@ export const VideoView: React.FC<VideoViewProps> = ({
         })}
       </div>
 
-      {/* Top 320x50 Mobile Display Banner in Video Reels */}
-      <BannerAd320x50 placement="videos" />
-
       {/* Video Grid: 2 videos per line */}
       <div className="grid grid-cols-2 gap-2 sm:gap-4 w-full max-w-2xl mx-auto">
         {sortedVideos.slice(0, visibleCount).map((video, index) => {
@@ -218,12 +216,17 @@ export const VideoView: React.FC<VideoViewProps> = ({
           const isBlurOnly = isBlurred && !isCoinLocked && !isAdLocked;
           const isLocked = isCoinLocked || isAdLocked;
           const coinPrice = getMediaCoinPrice(video, bannerConfig);
+          const showInGridAd = index === 2 || (index > 2 && (index - 2) % 5 === 0);
+          const adCardsSoFar = index >= 2 ? 1 + Math.floor((index - 2) / 5) : 0;
+          const totalGridCells = index + 1 + adCardsSoFar;
+          const showFullBanner = totalGridCells % 6 === 0 && index < Math.min(sortedVideos.length, visibleCount) - 1;
+          const adStep = Math.floor(totalGridCells / 6);
 
           return (
             <React.Fragment key={video.id ? `video-${video.id}` : `video-slot-${video.slotNumber}-${index}`}>
               <div
-                onMouseEnter={() => { if (!isLocked) prefetchVideoSource(video); }}
-                onPointerDown={() => { if (!isLocked) prefetchVideoSource(video); }}
+                onMouseEnter={() => { if (!isLocked) prefetchVideoSource(video, { lightweightOnly: true }); }}
+                onPointerDown={() => { if (!isLocked) prefetchVideoSource(video, { lightweightOnly: true }); }}
                 onClick={() => {
                   soundFX.playPop();
                   if (isAdLocked) {
@@ -413,10 +416,23 @@ export const VideoView: React.FC<VideoViewProps> = ({
               </div>
             </div>
 
-            {/* In-feed Video Ad Banner every 4 videos */}
-            {(index + 1) % 4 === 0 && (
-              <div className="col-span-full">
-                <AdBanner slotName={`video-infeed-${index}`} format="infeed" config={bannerConfig} title="Sponsored High-CPM Video Ad" />
+            {/* Native In-Grid AD Card (slot #4 Row 2 Right & repeating every 5 videos) */}
+            {showInGridAd && (
+              <InGridAdCard
+                placement={`video-ingrid-${index}`}
+                config={bannerConfig}
+                aspectClass="min-h-[168px] h-full"
+              />
+            )}
+
+            {/* In-feed Video Ad Banner aligned cleanly on even 2-column rows */}
+            {showFullBanner && (
+              <div className="col-span-full w-full max-w-full overflow-hidden my-1">
+                {adStep % 2 === 1 ? (
+                  <BannerAd320x50 placement={`video-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
+                ) : (
+                  <BannerAd300x250 placement={`video-scroll-${adStep}`} config={bannerConfig} className="!my-0" />
+                )}
               </div>
             )}
           </React.Fragment>
@@ -424,26 +440,17 @@ export const VideoView: React.FC<VideoViewProps> = ({
       })}
     </div>
 
-      {sortedVideos.length > visibleCount && (
-        <div className="flex justify-center pt-2">
-          <button
-            type="button"
-            onClick={() => {
-              soundFX.playPop();
-              setVisibleCount((c) => c + 24);
-            }}
-            className="px-6 py-2.5 rounded-2xl bg-gradient-to-r from-[#8b4dff]/20 to-[#00d2ff]/20 hover:from-[#8b4dff]/35 hover:to-[#00d2ff]/35 border border-[#8b4dff]/40 text-xs font-extrabold text-white transition-all"
-          >
-            আরও ভিডিও দেখুন (+24 · {sortedVideos.length - visibleCount}টি বাকি)
-          </button>
-        </div>
-      )}
+      <AutoScrollSentinel
+        hasMore={sortedVideos.length > visibleCount}
+        onLoadMore={() => setVisibleCount((c) => Math.min(sortedVideos.length, c + 24))}
+        label="আরও ভিডিও অটোমেটিক লোড হচ্ছে..."
+        remainingCount={Math.max(0, sortedVideos.length - visibleCount)}
+      />
 
-      {/* 300x250 Display Banner Advertisement (Videos) */}
-      <BannerAd300x250 placement="videos" />
-
-      {/* Bottom Ad Banner */}
-      <AdBanner slotName="video-bottom" format="banner" config={bannerConfig} />
+      {/* Bottom Ad matching exact video grid width */}
+      <div className="w-full max-w-2xl mx-auto overflow-hidden">
+        <BannerAd300x250 placement="videos" config={bannerConfig} className="!my-0" />
+      </div>
     </div>
   );
 };

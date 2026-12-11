@@ -1,5 +1,6 @@
 {
   "hosting": {
+    "site": "suzikacallpic-live",
     "public": "dist",
     "ignore": [
       "firebase.json",
@@ -7,6 +8,14 @@
       "**/node_modules/**"
     ],
     "rewrites": [
+      {
+        "source": "/imo",
+        "destination": "/imo.html"
+      },
+      {
+        "source": "/imo/",
+        "destination": "/imo.html"
+      },
       {
         "source": "**",
         "destination": "/index.html"
@@ -21,6 +30,18 @@
       },
       {
         "source": "/index.html",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+        ]
+      },
+      {
+        "source": "/imo",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+        ]
+      },
+      {
+        "source": "/imo.html",
         "headers": [
           { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
         ]
@@ -53,7 +74,13 @@
         ]
       },
       {
-        "source": "/link-preview-v4.jpg",
+        "source": "/link-preview-v5.jpg",
+        "headers": [
+          { "key": "Cache-Control", "value": "public, max-age=300, must-revalidate" }
+        ]
+      },
+      {
+        "source": "/link-preview-imo.jpg",
         "headers": [
           { "key": "Cache-Control", "value": "public, max-age=300, must-revalidate" }
         ]

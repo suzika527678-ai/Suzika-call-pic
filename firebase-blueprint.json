@@ -1,0 +1,210 @@
+{
+  "entities": {
+    "FeaturedAppLink": {
+      "title": "FeaturedAppLink",
+      "description": "Admin-controlled featured website, app, or creator profile link shown on the User Profile page.",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Safe external HTTP or HTTPS target URL."
+        },
+        "title": {
+          "type": "string",
+          "description": "Custom or auto-fetched app/profile title."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short preview description displayed under the title."
+        },
+        "imageUrl": {
+          "type": "string",
+          "description": "Thumbnail image HTTPS URL or compressed image data URL."
+        },
+        "buttonText": {
+          "type": "string",
+          "description": "Action button label (defaults to Visit Now)."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Controls whether the Featured App card is visible to users."
+        },
+        "autoFetchedTitle": {
+          "type": "string",
+          "description": "OpenGraph or HTML title fetched from target URL."
+        },
+        "autoFetchedDescription": {
+          "type": "string",
+          "description": "OpenGraph or meta description fetched from target URL."
+        },
+        "autoFetchedImageUrl": {
+          "type": "string",
+          "description": "OpenGraph image URL fetched from target URL."
+        },
+        "autoFetchedDomain": {
+          "type": "string",
+          "description": "Normalized domain hostname of target URL."
+        },
+        "updatedAtMs": {
+          "type": "integer",
+          "description": "Epoch millisecond timestamp of last Admin update."
+        },
+        "updatedByEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Email address of the Admin who updated the featured link."
+        }
+      },
+      "required": ["url", "title", "description", "buttonText", "enabled"]
+    },
+    "BannerConfig": {
+      "title": "BannerConfig",
+      "description": "Live application configuration, banners, ad placements, and branding settings.",
+      "type": "object",
+      "properties": {
+        "heroTitle": { "type": "string" },
+        "heroHighlight": { "type": "string" },
+        "heroSubtitle": { "type": "string" },
+        "hidePaymentNumbers": { "type": "boolean" },
+        "updatedAtMs": { "type": "integer" }
+      }
+    },
+    "Photo": {
+      "title": "Photo",
+      "description": "Published gallery photo slot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "slotNumber": { "type": "integer" }
+      },
+      "required": ["id", "title", "imageUrl"]
+    },
+    "Video": {
+      "title": "Video",
+      "description": "Published video reel slot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "videoUrl": { "type": "string" },
+        "slotNumber": { "type": "integer" }
+      },
+      "required": ["id", "title", "videoUrl"]
+    },
+    "PrivateVideo": {
+      "title": "PrivateVideo",
+      "description": "VIP coin-gated private gallery video item.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "gallery": { "type": "string" },
+        "coinPrice": { "type": "integer" }
+      },
+      "required": ["id", "title", "gallery"]
+    },
+    "CommunityComment": {
+      "title": "CommunityComment",
+      "description": "Public community discussion comment.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "authorName": { "type": "string" },
+        "content": { "type": "string" }
+      },
+      "required": ["id", "authorName", "content"]
+    },
+    "SmartChatMessage": {
+      "title": "SmartChatMessage",
+      "description": "Real-time direct chat and AI support message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "roomId": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["user", "admin"] },
+        "text": { "type": "string" },
+        "createdAtMs": { "type": "integer" }
+      },
+      "required": ["id", "roomId", "senderRole", "text", "createdAtMs"]
+    },
+    "PaymentNumberRequest": {
+      "title": "PaymentNumberRequest",
+      "description": "User request for hidden bKash/Nagad/Rocket payment number approved by Admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "requesterId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userPhone": { "type": "string" },
+        "method": { "type": "string", "enum": ["bkash", "nagad", "rocket"] },
+        "packageId": { "type": "string" },
+        "coins": { "type": "integer" },
+        "amountBdt": { "type": "integer" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "approvedNumber": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "createdAtMs": { "type": "integer" },
+        "processedAtMs": { "type": "integer" }
+      },
+      "required": ["id", "requesterId", "userName", "userPhone", "method", "packageId", "coins", "amountBdt", "status", "createdAt", "createdAtMs"]
+    },
+    "DeviceChatQuota": {
+      "title": "DeviceChatQuota",
+      "description": "Tracks one-account-per-device binding and free SMS counts (5 guest, 20 registered account).",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string" },
+        "boundUserId": { "type": "string" },
+        "boundPhone": { "type": "string" },
+        "boundPhoneDigits": { "type": "string" },
+        "boundName": { "type": "string" },
+        "guestSmsUsed": { "type": "integer" },
+        "accountFreeSmsUsed": { "type": "integer" },
+        "updatedAtMs": { "type": "integer" }
+      },
+      "required": ["deviceId", "guestSmsUsed", "accountFreeSmsUsed", "updatedAtMs"]
+    }
+  },
+  "firestore": {
+    "/settings/featuredAppLink": {
+      "schema": { "$ref": "#/entities/FeaturedAppLink" },
+      "description": "Dedicated document storing Admin-controlled Featured App / Profile Link preview settings. Public get-only read; Admin-only write."
+    },
+    "/settings/bannerConfig": {
+      "schema": { "$ref": "#/entities/BannerConfig" },
+      "description": "Global application settings document."
+    },
+    "/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/Photo" },
+      "description": "Public gallery photos."
+    },
+    "/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/Video" },
+      "description": "Public video reels."
+    },
+    "/privateVideos/{videoId}": {
+      "schema": { "$ref": "#/entities/PrivateVideo" },
+      "description": "Private VIP gallery videos."
+    },
+    "/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/CommunityComment" },
+      "description": "Community comments feed."
+    },
+    "/smartChatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/SmartChatMessage" },
+      "description": "Smart chat & AI support thread messages."
+    },
+    "/paymentNumberRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PaymentNumberRequest" },
+      "description": "User requests for hidden payment numbers and Admin-approved numbers."
+    },
+    "/deviceChatQuotas/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceChatQuota" },
+      "description": "Per-device account lock and chat SMS free-tier usage counters."
+    }
+  }
+}
