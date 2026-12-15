@@ -1,4 +1,4 @@
-const CACHE_NAME = 'suzika-pwa-v46';
+const CACHE_NAME = 'suzika-pwa-v47';
 const FIRESTORE_REST_BASE = 'https://firestore.googleapis.com/v1/projects/suzika-call-pic/databases/(default)/documents';
 const CHUNK_RAW_BYTES = 680 * 1024;
 const MAX_SW_CACHED_CHUNKS = 180; // ~122 MB LRU RAM cache inside Service Worker
@@ -358,7 +358,14 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       return Promise.allSettled(
-        APP_SHELL_URLS.map((url) => cache.add(url).catch(() => null))
+        APP_SHELL_URLS.map(async (url) => {
+          try {
+            const res = await fetch(new Request(url, { cache: 'reload' }));
+            if (res && res.ok) {
+              await cache.put(url, res);
+            }
+          } catch {}
+        })
       );
     })
   );

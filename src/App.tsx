@@ -1153,6 +1153,8 @@ export default function App() {
     );
 
     const syncMetaRef = doc(db, 'settings', 'syncMeta');
+    let syncMetaInitialized = false;
+    let lastMediaUpdatedAtMs = 0;
     const unsubSyncMeta = onSnapshot(syncMetaRef, (docSnap) => {
       if (!active || !docSnap.exists()) return;
       const data = docSnap.data();
@@ -1160,6 +1162,18 @@ export default function App() {
         Array.isArray(data?.deletedPhotoIds) ? data.deletedPhotoIds : [],
         Array.isArray(data?.deletedVideoIds) ? data.deletedVideoIds : []
       );
+      const incomingMediaTs = Number(data?.mediaUpdatedAtMs) || 0;
+      if (!syncMetaInitialized) {
+        syncMetaInitialized = true;
+        lastMediaUpdatedAtMs = incomingMediaTs;
+      } else if (incomingMediaTs > lastMediaUpdatedAtMs && !docSnap.metadata.fromCache) {
+        lastMediaUpdatedAtMs = incomingMediaTs;
+        try {
+          localStorage.removeItem('zuzika_photos_archive_synced_v1');
+          localStorage.removeItem('zuzika_pv_archive_synced_v1');
+        } catch {}
+        forceLiveRefresh(false);
+      }
     }, (err) => console.warn(err));
 
     // Bounded live photos listener (newest 35 by slotNumber so Watch stream resolves in <1s instead of 35MB stall;
@@ -1493,33 +1507,80 @@ export default function App() {
     const unsubs: Array<() => void> = [];
 
     if (isAdminLoggedIn) {
+      let regFlushTimer: number | null = null;
+      let pendingRegList: UserAccount[] | null = null;
       unsubs.push(
-        onSnapshot(collection(db, 'registeredUsers'), (snapshot) => {
-          if (!active) return;
-          if (!snapshot.empty || !snapshot.metadata.fromCache) {
-            const list = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as UserAccount));
-            list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-            setRegisteredUsers(list);
-          }
-        }, (err) => console.warn(err))
+        onSnapshot(
+          query(collection(db, 'registeredUsers'), orderBy('createdAtMs', 'desc'), limit(300)),
+          (snapshot) => {
+            if (!active) return;
+            if (!snapshot.empty || !snapshot.metadata.fromCache) {
+              const list = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as UserAccount));
+              list.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+              if (!pendingRegList) {
+                pendingRegList = list;
+                setRegisteredUsers(list);
+              } else {
+                pendingRegList = list;
+                if (regFlushTimer !== null) window.clearTimeout(regFlushTimer);
+                regFlushTimer = window.setTimeout(() => {
+                  regFlushTimer = null;
+                  if (active && pendingRegList) {
+                    setRegisteredUsers(pendingRegList);
+                  }
+                }, 350);
+              }
+            }
+          },
+          (err) => console.warn(err)
+        )
       );
 
+      let guestFlushTimer: number | null = null;
+      let pendingGuestList: GuestVisitor[] | null = null;
+      let guestInitialApplied = false;
       unsubs.push(
-        onSnapshot(collection(db, 'guestVisitors'), (snapshot) => {
-          if (!active) return;
-          const list = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as GuestVisitor));
-          list.sort((a, b) => (b.lastActiveAtMs || 0) - (a.lastActiveAtMs || 0));
-          setGuestVisitors(list);
-        }, (err) => console.warn(err))
+        onSnapshot(
+          query(collection(db, 'guestVisitors'), orderBy('lastActiveAtMs', 'desc'), limit(200)),
+          (snapshot) => {
+            if (!active) return;
+            const list = snapshot.docs.map((d) => ({ ...d.data(), id: d.id } as GuestVisitor));
+            list.sort((a, b) => (b.lastActiveAtMs || 0) - (a.lastActiveAtMs || 0));
+            if (!guestInitialApplied) {
+              guestInitialApplied = true;
+              setGuestVisitors(list);
+              return;
+            }
+            pendingGuestList = list;
+            if (guestFlushTimer === null) {
+              guestFlushTimer = window.setTimeout(() => {
+                guestFlushTimer = null;
+                if (active && pendingGuestList) {
+                  setGuestVisitors(pendingGuestList);
+                }
+              }, 700);
+            }
+          },
+          (err) => console.warn(err)
+        )
       );
 
+      unsubs.push(() => {
+        if (regFlushTimer !== null) window.clearTimeout(regFlushTimer);
+        if (guestFlushTimer !== null) window.clearTimeout(guestFlushTimer);
+      });
+
       unsubs.push(
-        onSnapshot(collection(db, 'coinRechargeRequests'), (snapshot) => {
-          if (!active) return;
-          const cloudReqs = snapshot.docs.map((d) => d.data() as CoinRechargeRequest);
-          cloudReqs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-          setCoinRechargeRequests(cloudReqs);
-        }, (err) => console.warn(err))
+        onSnapshot(
+          query(collection(db, 'coinRechargeRequests'), orderBy('createdAtMs', 'desc'), limit(100)),
+          (snapshot) => {
+            if (!active) return;
+            const cloudReqs = snapshot.docs.map((d) => d.data() as CoinRechargeRequest);
+            cloudReqs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+            setCoinRechargeRequests(cloudReqs);
+          },
+          (err) => console.warn(err)
+        )
       );
 
       unsubs.push(
@@ -1850,6 +1911,12 @@ export default function App() {
     });
     return () => window.cancelAnimationFrame(raf);
   }, []);
+
+  useEffect(() => {
+    if (currentTab === 'admin' && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('suzika-force-live-sync'));
+    }
+  }, [currentTab]);
 
   // Keep Browser Tab & OpenGraph title consistent across Home, Gallery, Videos, Comments, and Profile
   useEffect(() => {
@@ -3515,6 +3582,8 @@ export default function App() {
         setSelectedCategory('All');
       }
 
+      bumpMediaSyncMeta();
+
       // 6. User notification
       setNotifications((prev) => [
         {
@@ -3587,6 +3656,8 @@ export default function App() {
       if (currentTab !== 'admin') {
         setCurrentTab('videos');
       }
+
+      bumpMediaSyncMeta();
 
       // 6. User notification
       setNotifications((prev) => [
@@ -3740,19 +3811,42 @@ export default function App() {
       ...prev,
     ]);
 
+    if (succeeded > 0) {
+      bumpMediaSyncMeta();
+    }
+
     return { succeeded, failed };
   };
 
   const syncDeletedMetaToFirestore = () => {
+    const now = Date.now();
     setDoc(
       doc(db, 'settings', 'syncMeta'),
       cleanFirestoreDoc({
         deletedPhotoIds: Array.from(deletedPhotoIdsRef.current).slice(-500),
         deletedVideoIds: Array.from(deletedVideoIdsRef.current).slice(-500),
-        updatedAt: Date.now(),
-      })
+        updatedAt: now,
+        mediaUpdatedAtMs: now,
+      }),
+      { merge: true }
     ).catch((err) => console.warn('syncMeta write notice:', err));
   };
+
+  const mediaSyncBumpTimerRef = React.useRef<number | null>(null);
+  const bumpMediaSyncMeta = React.useCallback(() => {
+    if (mediaSyncBumpTimerRef.current !== null) {
+      window.clearTimeout(mediaSyncBumpTimerRef.current);
+    }
+    mediaSyncBumpTimerRef.current = window.setTimeout(() => {
+      mediaSyncBumpTimerRef.current = null;
+      const now = Date.now();
+      setDoc(
+        doc(db, 'settings', 'syncMeta'),
+        { mediaUpdatedAtMs: now, updatedAt: now },
+        { merge: true }
+      ).catch(() => {});
+    }, 350);
+  }, []);
 
   const handleDeletePhoto = (photoId: string) => {
     deletedPhotoIdsRef.current.add(photoId);
@@ -3837,6 +3931,7 @@ export default function App() {
       }
     });
     setUnlockRevision((r) => r + 1);
+    bumpMediaSyncMeta();
     if (selectedPhoto && selectedPhoto.id === stampedPhoto.id) {
       setSelectedPhoto(stampedPhoto);
     }
@@ -3929,6 +4024,7 @@ export default function App() {
       }
     });
     setUnlockRevision((r) => r + 1);
+    bumpMediaSyncMeta();
     if (selectedVideo && selectedVideo.id === stampedVideo.id) {
       setSelectedVideo(stampedVideo);
     }
@@ -3998,6 +4094,7 @@ export default function App() {
         console.warn('Firestore bannerConfig save notice:', res.error);
       }
     });
+    bumpMediaSyncMeta();
     isBackendStreamAvailable()
       .then((hasBackend) => {
         if (!hasBackend) return;
@@ -4061,6 +4158,7 @@ export default function App() {
     await saveDocToFirestoreReliable('privateVideos', video.id, cleanFirestoreDoc(video)).catch((err) => {
       console.warn('Private video Firestore write error:', err);
     });
+    bumpMediaSyncMeta();
   };
 
   const handleDeletePrivateVideo = (videoId: string) => {
@@ -4093,6 +4191,7 @@ export default function App() {
     await saveDocToFirestoreReliable('privateVideos', stamped.id, cleaned).catch((err) => {
       console.warn('Private video Firestore update error:', err);
     });
+    bumpMediaSyncMeta();
   };
 
   const handleApplyGlobalFreePreviewToAll = async (seconds: number) => {
@@ -4128,6 +4227,7 @@ export default function App() {
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length || 1) }, () => runWorker()));
+    bumpMediaSyncMeta();
   };
 
   const handleBatchUpdatePrivateVideosPreviewSeconds = async (
@@ -4198,6 +4298,7 @@ export default function App() {
       }
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, targets.length || 1) }, () => runWorker()));
+    bumpMediaSyncMeta();
   };
 
   const handleSubmitRechargeRequest = async (payload: {

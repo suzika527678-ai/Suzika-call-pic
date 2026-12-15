@@ -2,10 +2,12 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, Clock, Download, Loader2, ShieldCheck, Volume2, VolumeX, X } from 'lucide-react';
 import { AppBannerConfig } from '../types';
 import {
+  buildBannerAdsterraSrcDoc,
   buildIsolatedAdsterraSrcDoc,
   fireVastTrackingUrls,
   isLikelyVastUrl,
   parseAdsterraTag,
+  resolveBannerAdsterraConfig,
   ResolvedVastCreative,
   resolveVastXml,
 } from '../utils/adsterraTagParser';
@@ -68,88 +70,71 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
     return configured.startsWith('https://') ? configured : DEFAULT_SOCIAL_BAR_SCRIPT_URL;
   }, [bannerConfig?.webAdScriptUrl]);
 
-  const activeBannerKey = useMemo(() => {
-    const raw = (bannerConfig?.adsterraBannerKey || '').trim();
-    if (!raw) return DEFAULT_ADSTERRA_300X250_KEY;
-    if (raw.includes('<script')) {
-      const m = raw.match(/['"]?key['"]?\s*:\s*['"]([a-zA-Z0-9_-]{12,64})['"]/);
-      if (m?.[1]) return m[1];
+  // Prefer the real 300x250 Adsterra banner tag first (never treat a /4/ Smartlink URL as a /22/ banner key)
+  const resolvedDisplayAd = useMemo(() => {
+    const candidates = [
+      (bannerConfig?.adsterraBanner300Tag || '').trim(),
+      (bannerConfig?.adsterraBanner320Tag || '').trim(),
+      (bannerConfig?.adsterraBannerKey || '').trim(),
+    ];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const resolved = resolveBannerAdsterraConfig(candidate, DEFAULT_ADSTERRA_300X250_KEY);
+      if (resolved.kind !== 'direct_link') {
+        return resolved;
+      }
     }
-    if (/^https?:\/\//i.test(raw)) {
-      const m = raw.match(/\/([a-f0-9]{20,64})(?:[/?#]|$)/i);
-      return m?.[1] || DEFAULT_ADSTERRA_300X250_KEY;
-    }
-    const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '');
-    return /^[a-f0-9]{16,64}$/i.test(cleaned) ? cleaned : DEFAULT_ADSTERRA_300X250_KEY;
-  }, [bannerConfig?.adsterraBannerKey]);
+    return resolveBannerAdsterraConfig(DEFAULT_ADSTERRA_300X250_KEY, DEFAULT_ADSTERRA_300X250_KEY);
+  }, [
+    bannerConfig?.adsterraBanner300Tag,
+    bannerConfig?.adsterraBanner320Tag,
+    bannerConfig?.adsterraBannerKey,
+  ]);
+
+  const directSponsorUrl = useMemo(() => {
+    const candidates = [
+      (bannerConfig?.webSmartLinkUrl || '').trim(),
+      (bannerConfig?.webBannerClickUrl || '').trim(),
+      (bannerConfig?.adsterraBannerKey || '').trim(),
+      (bannerConfig?.webVideoAdUrl || '').trim(),
+    ];
+    return (
+      candidates.find(
+        (u) => /^https?:\/\//i.test(u) && !isLikelyVastUrl(u) && !isDirectVideoFile(u)
+      ) || ''
+    );
+  }, [
+    bannerConfig?.webSmartLinkUrl,
+    bannerConfig?.webBannerClickUrl,
+    bannerConfig?.adsterraBannerKey,
+    bannerConfig?.webVideoAdUrl,
+  ]);
 
   const rawVideoTag = useMemo(() => {
     const primary = (bannerConfig?.videoPlayAdTagUrl || '').trim();
-    if (primary) return primary;
-    return (bannerConfig?.webVideoAdUrl || '').trim();
-  }, [bannerConfig?.videoPlayAdTagUrl, bannerConfig?.webVideoAdUrl]);
+    if (primary) {
+      const parsedPrimary = parseAdsterraTag(primary, socialBarScriptUrl);
+      if (parsedPrimary.kind !== 'conflict' && parsedPrimary.kind !== 'none') {
+        return primary;
+      }
+    }
+    const secondary = (bannerConfig?.webVideoAdUrl || '').trim();
+    if (secondary && (isDirectVideoFile(secondary) || isLikelyVastUrl(secondary))) {
+      return secondary;
+    }
+    return '';
+  }, [bannerConfig?.videoPlayAdTagUrl, bannerConfig?.webVideoAdUrl, socialBarScriptUrl]);
 
   const parsedVideoTag = useMemo(
     () => parseAdsterraTag(rawVideoTag, socialBarScriptUrl),
     [rawVideoTag, socialBarScriptUrl]
   );
 
-  // Renders real Adsterra 300x250 Ad + Social Bar inside isolated iframe so center box is always an active live ad
+  // Renders real Adsterra 300x250 Sponsored Ad inside isolated iframe with automatic blocked/empty detection
   const socialBarAndDisplayAdSrcDoc = useMemo(() => {
-    return `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <style>
-      html, body {
-        margin: 0;
-        padding: 0;
-        width: 100%;
-        height: 100%;
-        background: transparent;
-        overflow: hidden;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        color: #ffffff;
-        font-family: system-ui, -apple-system, sans-serif;
-      }
-      .ad-box {
-        width: 300px;
-        height: 250px;
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        overflow: hidden;
-      }
-    </style>
-  </head>
-  <body>
-    <div class="ad-box">
-      <script type="text/javascript">
-        window.atOptions = {
-          'key': '${activeBannerKey}',
-          'format': 'iframe',
-          'height': 250,
-          'width': 300,
-          'params': {}
-        };
-      </script>
-      <script
-        type="text/javascript"
-        src="https://bicea.org/22/${activeBannerKey}"
-        onerror="try{window.parent.postMessage({type:'suzika-download-ad-blocked',id:'${instanceId}'},'*')}catch(e){}"
-      ></script>
-    </div>
-    <script
-      data-cfasync="false"
-      src="${socialBarScriptUrl}"
-      onerror="try{window.parent.postMessage({type:'suzika-socialbar-blocked',id:'${instanceId}'},'*')}catch(e){}"
-    ></script>
-  </body>
-</html>`;
-  }, [activeBannerKey, socialBarScriptUrl, instanceId]);
+    if (resolvedDisplayAd.kind === 'direct_link') return '';
+    return buildBannerAdsterraSrcDoc(instanceId, resolvedDisplayAd, 300, 250);
+  }, [resolvedDisplayAd, instanceId]);
 
   const finishAndDownload = () => {
     if (completedRef.current) return;
@@ -279,7 +264,11 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
       if (!event.data || event.data.id !== instanceId) return;
       if (stage === 'video_iframe' && event.data.type === 'suzika-interstitial-failed') {
         activateSocialBarFallback();
-      } else if (event.data.type === 'suzika-download-ad-blocked') {
+      } else if (
+        event.data.type === 'suzika-download-ad-blocked' ||
+        event.data.type === 'suzika-ad-slot-blocked' ||
+        event.data.type === 'suzika-adsterra-slot-empty'
+      ) {
         setDisplayAdBlocked(true);
       }
     };
@@ -521,7 +510,7 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
             </div>
 
             <div className="w-full min-h-[260px] py-2 rounded-2xl bg-[#080b14] border border-[#242c47] overflow-hidden relative flex items-center justify-center">
-              {!displayAdBlocked ? (
+              {!displayAdBlocked && socialBarAndDisplayAdSrcDoc ? (
                 <iframe
                   title="Adsterra Social Bar & Display Ad"
                   srcDoc={socialBarAndDisplayAdSrcDoc}
@@ -531,6 +520,29 @@ export const DownloadFullscreenAdModal: React.FC<DownloadFullscreenAdModalProps>
                   sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-top-navigation-by-user-activation"
                   className="w-[300px] h-[250px] border-0 bg-transparent relative z-10 mx-auto"
                 />
+              ) : directSponsorUrl ? (
+                <a
+                  href={directSponsorUrl}
+                  target="_blank"
+                  rel="noopener noreferrer sponsored"
+                  className="w-full h-full min-h-[240px] flex flex-col items-center justify-center p-5 text-center space-y-3 group hover:bg-[#0d1222] transition-colors"
+                >
+                  <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-[#ff35bb]/25 to-[#00d2ff]/25 border border-[#ff35bb]/40 flex items-center justify-center text-[#00d2ff]">
+                    <ArrowUpRight className="w-6 h-6" />
+                  </div>
+                  <div className="space-y-1">
+                    <p className="text-xs sm:text-sm font-bold text-white">
+                      {bannerConfig?.sponsorTitle || 'Sponsored Partner Offer'}
+                    </p>
+                    <p className="text-[11px] text-[#9da4b8] max-w-xs mx-auto">
+                      &ldquo;{mediaTitle}&rdquo; — {countdown} সেকেন্ডের মধ্যে ডাউনলোড হবে
+                    </p>
+                  </div>
+                  <span className="px-4 py-2 rounded-xl bg-gradient-to-r from-[#ff35bb] to-[#8b4dff] text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg group-hover:brightness-110 transition-all">
+                    <span>{bannerConfig?.sponsorButtonText || 'স্পনসর অফার দেখুন'}</span>
+                    <ArrowUpRight className="w-3.5 h-3.5" />
+                  </span>
+                </a>
               ) : (
                 <div className="flex flex-col items-center justify-center p-5 text-center space-y-2">
                   <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-[#ff35bb]/25 to-[#00d2ff]/25 border border-[#ff35bb]/40 flex items-center justify-center text-[#00d2ff]">

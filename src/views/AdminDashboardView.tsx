@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState, useTransition } from 'react';
 import { 
   ShieldCheck, 
   LayoutGrid, 
@@ -286,6 +286,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   };
 
   const [activeSection, setActiveSection] = useState<'overview' | 'users' | 'photos' | 'videos' | 'private' | 'comments' | 'inbox' | 'ads' | 'banners' | 'telegram' | 'featured_link' | 'backup'>(initialSection || 'overview');
+  const [, startSectionTransition] = useTransition();
 
   React.useEffect(() => {
     if (initialSection) {
@@ -293,6 +294,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
   }, [initialSection]);
   const [userSearchQuery, setUserSearchQuery] = useState('');
+  const deferredUserSearch = useDeferredValue(userSearchQuery);
   const [userListFilter, setUserListFilter] = useState<'registered' | 'active' | 'guests'>('registered');
   const [userSortBy, setUserSortBy] = useState<'active_first' | 'most_sms' | 'newest' | 'coins_desc'>('active_first');
   const [userViewMode, setUserViewMode] = useState<'compact' | 'cards'>('compact');
@@ -305,15 +307,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   const [presenceNow, setPresenceNow] = useState<number>(() => Date.now());
 
   React.useEffect(() => {
-    setPresenceNow(Date.now());
-  }, [registeredUsers, guestVisitors]);
-
-  React.useEffect(() => {
     if (!isAdminUnlocked || (activeSection !== 'users' && activeSection !== 'overview')) return;
     setPresenceNow(Date.now());
     const timer = window.setInterval(() => {
       setPresenceNow(Date.now());
-    }, 15_000);
+    }, 20_000);
     return () => window.clearInterval(timer);
   }, [isAdminUnlocked, activeSection]);
 
@@ -339,12 +337,15 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   );
   const totalActiveOnline = activeRegisteredUsers.length + activeGuestVisitors.length;
 
-  // Per-user real SMS/chat counts computed from live Smart Chat messages
+  // Per-user real SMS/chat counts computed from live Smart Chat messages (computed only when Users tab is active)
   const { userSmsStatsMap, totalUserSmsCount } = useMemo(() => {
     const map = new Map<
       string,
       { sentByUser: number; unread: number; total: number; lastAtMs: number; lastText: string }
     >();
+    if (activeSection !== 'users') {
+      return { userSmsStatsMap: map, totalUserSmsCount: 0 };
+    }
     let totalUserSms = 0;
 
     for (const m of smartChatMessages) {
@@ -367,7 +368,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     }
 
     return { userSmsStatsMap: map, totalUserSmsCount: totalUserSms };
-  }, [smartChatMessages]);
+  }, [smartChatMessages, activeSection]);
 
   const openChatForUser = (user: UserAccount) => {
     soundFX.playPop();
@@ -400,7 +401,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
   };
 
   const sortedFilteredUsers = useMemo(() => {
-    const q = userSearchQuery.trim().toLowerCase();
+    if (activeSection !== 'users' || userListFilter !== 'registered') return [];
+    const q = deferredUserSearch.trim().toLowerCase();
     const list = q
       ? registeredUsers.filter(
           (u) =>
@@ -431,10 +433,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       return (b.createdAtMs || 0) - (a.createdAtMs || 0);
     });
     return list;
-  }, [registeredUsers, userSearchQuery, userSortBy, presenceNow, userSmsStatsMap]);
+  }, [activeSection, userListFilter, registeredUsers, deferredUserSearch, userSortBy, presenceNow, userSmsStatsMap]);
 
   const sortedFilteredGuests = useMemo(() => {
-    const q = userSearchQuery.trim().toLowerCase();
+    if (activeSection !== 'users' || userListFilter !== 'guests') return [];
+    const q = deferredUserSearch.trim().toLowerCase();
     const list = q
       ? guestVisitors.filter(
           (g) =>
@@ -451,7 +454,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
       return (b.lastActiveAtMs || 0) - (a.lastActiveAtMs || 0);
     });
     return list;
-  }, [guestVisitors, userSearchQuery, presenceNow]);
+  }, [activeSection, userListFilter, guestVisitors, deferredUserSearch, presenceNow]);
 
   // Private VIP Video & Coin Management States
   const [privateTitle, setPrivateTitle] = useState('');
@@ -744,21 +747,37 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
 
   // Search in photos/videos
   const [searchAdmin, setSearchAdmin] = useState('');
+  const deferredAdminSearch = useDeferredValue(searchAdmin);
+
+  const filteredAdminPhotos = React.useMemo(() => {
+    if (activeSection !== 'photos') return [];
+    const search = (deferredAdminSearch || '').toLowerCase().trim();
+    if (!search) return photos;
+    return photos.filter((p) => {
+      if (!p) return false;
+      const titleMatch = (p.title || '').toLowerCase().includes(search);
+      const catMatch = (p.category || '').toLowerCase().includes(search);
+      const authorMatch = (p.author || '').toLowerCase().includes(search);
+      return titleMatch || catMatch || authorMatch;
+    });
+  }, [activeSection, photos, deferredAdminSearch]);
 
   // Track photos whose image URL failed to load (e.g. wiped /uploads/ files from old server restarts)
   const [brokenPhotoIds, setBrokenPhotoIds] = useState<Set<string>>(() => new Set());
-  const emptyUrlPhotoIds = React.useMemo(
-    () =>
-      photos
-        .filter((p) => !p.imageUrl || p.imageUrl.trim() === '' || p.imageUrl.startsWith('blob:'))
-        .map((p) => p.id),
-    [photos]
-  );
   const allBrokenPhotoIds = React.useMemo(() => {
-    const set = new Set<string>(brokenPhotoIds);
-    emptyUrlPhotoIds.forEach((id) => set.add(id));
-    return Array.from(set).filter((id) => photos.some((p) => p.id === id));
-  }, [brokenPhotoIds, emptyUrlPhotoIds, photos]);
+    if (activeSection !== 'photos') return [];
+    const photoIdSet = new Set(photos.map((p) => p.id));
+    const set = new Set<string>();
+    brokenPhotoIds.forEach((id) => {
+      if (photoIdSet.has(id)) set.add(id);
+    });
+    for (const p of photos) {
+      if (!p.imageUrl || p.imageUrl.trim() === '' || p.imageUrl.startsWith('blob:')) {
+        set.add(p.id);
+      }
+    }
+    return Array.from(set);
+  }, [activeSection, brokenPhotoIds, photos]);
 
   const [isReplacingVideoFile, setIsReplacingVideoFile] = useState(false);
 
@@ -769,12 +788,12 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     let cancelled = false;
     const verifyVideos = async () => {
       const nextBroken = new Set<string>();
-      for (const vid of videos) {
-        if (cancelled) return;
+      const BATCH_SIZE = 5;
+      const checkOneVideo = async (vid: VideoItem) => {
         const url = (vid.videoUrl || '').trim();
         if (!url || url.startsWith('blob:')) {
           nextBroken.add(vid.id);
-          continue;
+          return;
         }
         const streamId = extractStreamVideoId(url);
         if (streamId || vid.isCloudChunked) {
@@ -790,7 +809,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           if (!existsInCloud) {
             nextBroken.add(vid.id);
           }
-          continue;
+          return;
         }
         if (url === 'local-blob' || url === 'local-indexeddb' || url.startsWith('indexeddb:')) {
           try {
@@ -801,7 +820,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           } catch {
             nextBroken.add(vid.id);
           }
-          continue;
+          return;
         }
         if (url.startsWith('/uploads/')) {
           try {
@@ -814,6 +833,11 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
             nextBroken.add(vid.id);
           }
         }
+      };
+
+      for (let i = 0; i < videos.length; i += BATCH_SIZE) {
+        if (cancelled) return;
+        await Promise.allSettled(videos.slice(i, i + BATCH_SIZE).map(checkOneVideo));
       }
       if (!cancelled) {
         setBrokenVideoIds(nextBroken);
@@ -823,12 +847,13 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activeSection, videos]);
+  }, [activeSection, videos.length]);
 
-  const allBrokenVideoIds = React.useMemo(
-    () => Array.from(brokenVideoIds).filter((id) => videos.some((v) => v.id === id)),
-    [brokenVideoIds, videos]
-  );
+  const allBrokenVideoIds = React.useMemo(() => {
+    if (activeSection !== 'videos') return [];
+    const videoIdSet = new Set(videos.map((v) => v.id));
+    return Array.from(brokenVideoIds).filter((id) => videoIdSet.has(id));
+  }, [activeSection, brokenVideoIds, videos]);
 
   // File import ref
   const importFileRef = React.useRef<HTMLInputElement>(null);
@@ -1165,6 +1190,8 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                   'zuzika_photos_v4',
                   'zuzika_videos_v4',
                   'zuzika_private_videos_v1',
+                  'zuzika_photos_archive_synced_v1',
+                  'zuzika_pv_archive_synced_v1',
                 ].forEach((k) => {
                   try {
                     localStorage.removeItem(k);
@@ -1223,7 +1250,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           <button
             onClick={() => {
               soundFX.playPop();
-              setActiveSection('private');
+              startSectionTransition(() => {
+                setActiveSection('private');
+              });
             }}
             className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#ff35bb]/20 hover:bg-[#ff35bb]/35 text-[#ff8ce4] border border-[#ff35bb]/40 text-xs font-bold shadow-md active:scale-95 transition-all"
           >
@@ -1274,7 +1303,9 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
               key={item.id}
               onClick={() => {
                 soundFX.playPop();
-                setActiveSection(item.id as any);
+                startSectionTransition(() => {
+                  setActiveSection(item.id as any);
+                });
               }}
               className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all ${
                 isActive
@@ -1538,7 +1569,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 type="button"
                 onClick={() => {
                   soundFX.playPop();
-                  setUserListFilter('registered');
+                  startSectionTransition(() => setUserListFilter('registered'));
                 }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                   userListFilter === 'registered'
@@ -1553,7 +1584,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 type="button"
                 onClick={() => {
                   soundFX.playPop();
-                  setUserListFilter('active');
+                  startSectionTransition(() => setUserListFilter('active'));
                 }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all ${
                   userListFilter === 'active'
@@ -1569,7 +1600,7 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
                 type="button"
                 onClick={() => {
                   soundFX.playPop();
-                  setUserListFilter('guests');
+                  startSectionTransition(() => setUserListFilter('guests'));
                 }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all ${
                   userListFilter === 'guests'
@@ -2428,15 +2459,6 @@ export const AdminDashboardView: React.FC<AdminDashboardViewProps> = ({
           )}
 
           {(() => {
-            const filteredAdminPhotos = photos.filter((p) => {
-              if (!p) return false;
-              const search = (searchAdmin || '').toLowerCase().trim();
-              if (!search) return true;
-              const titleMatch = (p.title || '').toLowerCase().includes(search);
-              const catMatch = (p.category || '').toLowerCase().includes(search);
-              const authorMatch = (p.author || '').toLowerCase().includes(search);
-              return titleMatch || catMatch || authorMatch;
-            });
             const displayedAdminPhotos = filteredAdminPhotos.slice(0, visibleAdminPhotos);
             return (
           <div className="space-y-2">

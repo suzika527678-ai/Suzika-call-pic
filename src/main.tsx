@@ -16,6 +16,8 @@ if (typeof window !== 'undefined') {
           'zuzika_videos_v4',
           'zuzika_private_videos_v1',
           'zuzika_banner_config_v1',
+          'zuzika_photos_archive_synced_v1',
+          'zuzika_pv_archive_synced_v1',
         ].forEach((k) => {
           try {
             localStorage.removeItem(k);

@@ -996,94 +996,10 @@ function broadcastSyncEvent(eventType: string, payload: Record<string, any> = {}
 
 let firestoreServerWatcherStarted = false;
 function ensureServerFirestoreWatcher() {
+  // Browser clients subscribe directly via WebChannel onSnapshot, and server POST/DELETE
+  // routes invalidate feedCache & broadcast SSE immediately without holding Node.js gRPC Listen streams.
   if (firestoreServerWatcherStarted) return;
   firestoreServerWatcherStarted = true;
-  import('firebase/firestore')
-    .then(({ onSnapshot: fsOnSnapshot }) => {
-      let photosReady = false;
-      let videosReady = false;
-      let privateReady = false;
-      let bannerReady = false;
-      let syncMetaReady = false;
-
-      fsOnSnapshot(query(collection(fbDb, 'photos'), orderBy('slotNumber', 'desc'), limit(25)), (snap) => {
-        if (!photosReady) {
-          photosReady = true;
-          return;
-        }
-        feedCache = null;
-        const changes = snap.docChanges();
-        if (changes.length === 0) return;
-        const removed = changes.filter((c) => c.type === 'removed');
-        if (removed.length > 0 && removed.length === changes.length) {
-          removed.forEach((c) => broadcastSyncEvent('photo_deleted', { id: c.doc.id, source: 'firestore' }));
-        } else {
-          broadcastSyncEvent('photo_saved', { source: 'firestore' });
-        }
-      }, () => {});
-
-      fsOnSnapshot(query(collection(fbDb, 'videos'), limit(30)), (snap) => {
-        if (!videosReady) {
-          videosReady = true;
-          return;
-        }
-        feedCache = null;
-        const changes = snap.docChanges();
-        if (changes.length === 0) return;
-        const removed = changes.filter((c) => c.type === 'removed');
-        if (removed.length > 0 && removed.length === changes.length) {
-          removed.forEach((c) => broadcastSyncEvent('video_deleted', { id: c.doc.id, source: 'firestore' }));
-        } else {
-          broadcastSyncEvent('video_saved', { source: 'firestore' });
-        }
-      }, () => {});
-
-      fsOnSnapshot(query(collection(fbDb, 'privateVideos'), orderBy('slotNumber', 'desc'), limit(25)), (snap) => {
-        if (!privateReady) {
-          privateReady = true;
-          return;
-        }
-        feedCache = null;
-        const changes = snap.docChanges();
-        if (changes.length === 0) return;
-        const removed = changes.filter((c) => c.type === 'removed');
-        if (removed.length > 0 && removed.length === changes.length) {
-          removed.forEach((c) => broadcastSyncEvent('private_video_deleted', { id: c.doc.id, source: 'firestore' }));
-        } else {
-          broadcastSyncEvent('private_video_saved', { source: 'firestore' });
-        }
-      }, () => {});
-
-      fsOnSnapshot(doc(fbDb, 'settings', 'bannerConfig'), (docSnap) => {
-        if (!bannerReady) {
-          bannerReady = true;
-          return;
-        }
-        feedCache = null;
-        if (docSnap.exists()) {
-          broadcastSyncEvent('banner_updated', { bannerConfig: docSnap.data(), source: 'firestore' });
-        }
-      }, () => {});
-
-      fsOnSnapshot(doc(fbDb, 'settings', 'syncMeta'), (docSnap) => {
-        if (!syncMetaReady) {
-          syncMetaReady = true;
-          return;
-        }
-        feedCache = null;
-        if (docSnap.exists()) {
-          const sData = docSnap.data();
-          broadcastSyncEvent('sync_meta_updated', {
-            deletedPhotoIds: Array.isArray(sData?.deletedPhotoIds) ? sData.deletedPhotoIds : [],
-            deletedVideoIds: Array.isArray(sData?.deletedVideoIds) ? sData.deletedVideoIds : [],
-            source: 'firestore',
-          });
-        }
-      }, () => {});
-    })
-    .catch(() => {
-      firestoreServerWatcherStarted = false;
-    });
 }
 
 // Server-Side Firestore AI Auto-Reply Relay Worker:
@@ -1426,29 +1342,78 @@ function startSmartChatAiRelayWatcher() {
     }
   };
 
-  let lastRelaySnapshotAt = 0;
+  let relayCursorMs = Date.now() - 30_000;
+  let lastRelayActivityMs = Date.now();
 
-  import('firebase/firestore')
-    .then(({ onSnapshot: fsOnSnapshot }) => {
-      const q = query(collection(fbDb, 'smartChatMessages'), orderBy('createdAtMs', 'desc'), limit(15));
-      fsOnSnapshot(
-        q,
-        (snap) => {
-          lastRelaySnapshotAt = Date.now();
-          const list = snap.docs.map((d) => ({ ...d.data(), id: d.id }));
-          dispatchRelayOrdered(list);
-        },
-        () => {}
-      );
-    })
-    .catch(() => {});
+  const pollRelayViaRest = async () => {
+    let nextDelayMs = Date.now() - lastRelayActivityMs < 180_000 ? 7000 : 18_000;
+    try {
+      const res = await fetch(`${FIRESTORE_REST_BASE}:runQuery`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'smartChatMessages' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'createdAtMs' },
+                op: 'GREATER_THAN',
+                value: { integerValue: String(relayCursorMs) },
+              },
+            },
+            orderBy: [{ field: { fieldPath: 'createdAtMs' }, direction: 'ASCENDING' }],
+            limit: 10,
+          },
+        }),
+      });
+      if (res.status === 429) {
+        nextDelayMs = 60_000;
+      } else if (res.ok) {
+        const rows = await res.json();
+        if (Array.isArray(rows)) {
+          const newMsgs: any[] = [];
+          let maxTs = relayCursorMs;
+          for (const row of rows) {
+            const fields = row?.document?.fields;
+            if (!fields || typeof fields !== 'object') continue;
+            const obj: Record<string, any> = {};
+            for (const [k, v] of Object.entries<any>(fields)) {
+              if (v && typeof v === 'object') {
+                if ('stringValue' in v) obj[k] = v.stringValue;
+                else if ('integerValue' in v) obj[k] = Number(v.integerValue);
+                else if ('doubleValue' in v) obj[k] = Number(v.doubleValue);
+                else if ('booleanValue' in v) obj[k] = Boolean(v.booleanValue);
+              }
+            }
+            if (!obj.id && typeof row.document?.name === 'string') {
+              obj.id = row.document.name.split('/').pop();
+            }
+            if (obj.id) {
+              newMsgs.push(obj);
+              const ts = Number(obj.createdAtMs) || 0;
+              if (ts > maxTs) maxTs = ts;
+            }
+          }
+          if (newMsgs.length > 0) {
+            relayCursorMs = maxTs;
+            lastRelayActivityMs = Date.now();
+            nextDelayMs = 7000;
+            dispatchRelayOrdered(newMsgs);
+          }
+        }
+      }
+    } catch {
+      // Transient REST blip; retry on next tick cleanly without GrpcConnection errors
+    } finally {
+      setTimeout(() => {
+        void pollRelayViaRest();
+      }, nextDelayMs);
+    }
+  };
 
-  // Quota-safe safety poll (only when Watch stream hasn't delivered an event in 45s)
-  setInterval(async () => {
-    if (Date.now() - lastRelaySnapshotAt < 45_000) return;
-    const list = await readRecentSmartChatMsgsRestServer(5);
-    dispatchRelayOrdered(list);
-  }, 45_000);
+  setTimeout(() => {
+    void pollRelayViaRest();
+  }, 1500);
 }
 
 app.get('/api/events', (req, res) => {
